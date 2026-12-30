@@ -4,7 +4,7 @@
     pip install libtorrent prometheus_client
     python3 test/e2e.py build/bloodtracker
 """
-import http.client, os, signal, socket, subprocess, sys, tempfile, time, urllib.request
+import http.client, os, signal, socket, subprocess, sys, tempfile, time, traceback, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
 import libtorrent as lt
@@ -30,8 +30,13 @@ def announce(i, port=6881, left=1, extra=""):
     return f"/announce?info_hash={i:020d}&peer_id={i:020d}&port={port}&left={left}{extra}"
 
 
-def swarm_download(url, done):
+def swarm_download(url):
     """One client seeds, the other finds it through the tracker at `url` alone and downloads."""
+    def count(*key):
+        return metrics()[key]
+
+    seeders, completed = ("bloodtracker_peers", "seeder"), ("bloodtracker_announces_total", "completed")
+    before = count(*seeders), count(*completed)
     with tempfile.TemporaryDirectory() as tmp:
         src, dst = os.path.join(tmp, "src"), os.path.join(tmp, "dst")
         os.mkdir(src), os.mkdir(dst)
@@ -49,8 +54,9 @@ def swarm_download(url, done):
         seeder = lt.session({**base, "listen_interfaces": "127.0.0.1:16881"})
         seeder.add_torrent({"ti": info, "save_path": src})
         end = time.time() + 20
-        while metrics()[("bloodtracker_peers", "seeder")] < done and time.time() < end:
+        while count(*seeders) == before[0] and time.time() < end:
             time.sleep(0.2)
+        assert count(*seeders) == before[0] + 1, "the seeder did not announce"
         leecher = lt.session({**base, "listen_interfaces": "127.0.0.1:16882"})
         h = leecher.add_torrent({"ti": info, "save_path": dst})
         end = time.time() + 40
@@ -59,9 +65,9 @@ def swarm_download(url, done):
         assert h.status().is_seeding, "download did not finish"
         assert open(os.path.join(dst, "file.bin"), "rb").read() == data
         end = time.time() + 10
-        while metrics()[("bloodtracker_announces_total", "completed")] < done and time.time() < end:
+        while count(*completed) == before[1] and time.time() < end:
             time.sleep(0.2)
-        assert metrics()[("bloodtracker_announces_total", "completed")] == done
+        assert count(*completed) == before[1] + 1
 
 
 def hostile_connections():
@@ -192,9 +198,9 @@ def main():
     refuses_bad_settings()
     print("ok: bad settings stop the start")
     with Tracker() as t:
-        swarm_download(BASE + "/announce", 1)
+        swarm_download(BASE + "/announce")
         print("ok: libtorrent download over HTTP")
-        swarm_download(f"udp://127.0.0.1:{PORT}/announce", 2)
+        swarm_download(f"udp://127.0.0.1:{PORT}/announce")
         assert metrics()[("bloodtracker_requests_total", "udp")] >= 4
         print("ok: libtorrent download over UDP")
         get(announce(1, port=80, left=0), {"X-Forwarded-For": "1.2.3.4"})
@@ -220,8 +226,14 @@ def main():
         assert m[("bloodtracker_threads",)] == 3
         assert m[("bloodtracker_announces_total", "update")] == 40_000, m
         assert m[("bloodtracker_peers", "seeder")] + m[("bloodtracker_peers", "leecher")] == 500 * 32
-        swarm_download(f"udp://127.0.0.1:{PORT}/announce", 1)
+        swarm_download(f"udp://127.0.0.1:{PORT}/announce")
         print("ok: three threads, one swarm, nothing lost")
 
 
-main()
+try:
+    main()
+except Exception:
+    trace = traceback.format_exc()
+    if os.environ.get("GITHUB_ACTIONS"):
+        print("::error title=End to end::" + trace.replace("%", "%25").replace("\n", "%0A"))
+    sys.exit(trace)
