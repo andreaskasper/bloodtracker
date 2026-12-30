@@ -42,9 +42,11 @@
     <strong>On this page</strong>
     <a href="#compose">Docker Compose</a>
     <a href="#systemd">systemd</a>
+    <a href="#threads">How many threads</a>
     <a href="#proxy">Behind a reverse proxy</a>
     <a href="#kernel">Kernel settings</a>
     <a href="#firewall">Firewall</a>
+    <a href="#addresses">Several addresses</a>
     <a href="#updates">Updates and restarts</a>
   </aside>
 
@@ -63,7 +65,11 @@
     network_mode: host
     environment:
       BT_PORT: 6969
+      # BT_BIND: 203.0.113.5
+      # BT_THREADS: 2
+      # BT_ALLOWLIST: /lists/allow.txt
       # BT_TRUSTED_PROXIES: 127.0.0.1
+    # volumes: ["./lists:/lists:ro"]
     ulimits:
       nofile: 65536
     read_only: true
@@ -78,10 +84,17 @@
 sudo cp deploy/bloodtracker.service /etc/systemd/system/
 sudo systemctl enable --now bloodtracker</pre></div><p>The <a href="https://github.com/andreaskasper/bloodtracker/blob/main/deploy/bloodtracker.service">unit file</a> runs the tracker as a throwaway user without access to anything but the network.</p>
 </section>
+<section id="threads">
+<h2>How many threads</h2>
+<p>One thread answers more than 100,000 UDP announces per second even on slow machines. With an interval of 30 minutes, that is enough for well over 100 million peers, so the memory runs out first. Leave <code>BT_THREADS</code> at <code>1</code> unless <code>top</code> shows the tracker near 100&nbsp;%.</p><p>Every thread has its own sockets on the same port, and the kernel spreads the clients over them. Stay at or below the number of cores.</p><p>Measured on GitHub&rsquo;s runners with four cores, two of them busy with generating the load, in announces per second:</p><div class="table-wrap"><table><thead><tr><th></th><th>UDP, 1 thread</th><th>UDP, 2 threads</th><th>HTTP kept open, 1</th><th>HTTP kept open, 2</th></tr></thead><tbody>
+<tr><td>ARM</td><td>348,000</td><td>629,000</td><td>188,000</td><td>380,000</td></tr>
+<tr><td>AMD EPYC 7763</td><td>132,000</td><td>229,000</td><td>112,000</td><td>175,000</td></tr>
+</tbody></table></div><p>New HTTP connections gained little there (96,000 to 98,000 on ARM), most likely because the load generators were at their limit.</p>
+</section>
 <section id="proxy">
 <h2>Behind a reverse proxy</h2>
 <p>For HTTPS, put Traefik, Caddy or nginx in front and tell the tracker whom to believe:</p><div class="code"><div class="code-head"><span class="dots"><i></i><i></i><i></i></span><span class="name">environment</span></div>
-<pre data-lang="text">BT_TRUSTED_PROXIES=172.18.0.0/16</pre></div><p>Without it, every peer appears to have the proxy&rsquo;s address, and nobody finds anybody. With several proxies, list them all: the header is read from the right, and the first address that is not trusted is the client.</p><p>UDP does not pass through a web proxy. Publish that port directly.</p><div class="note"><strong>HTTPS is the expensive option.</strong> A handshake costs far more than the announce it protects. For a busy public tracker, offer UDP first.</div>
+<pre data-lang="text">BT_TRUSTED_PROXIES=172.18.0.0/16</pre></div><p>Without it, every peer appears to have the proxy&rsquo;s address, and nobody finds anybody. With several proxies, list them all: the header is read from the right, and the first address that is not trusted is the client. IPv6 networks such as <code>fd00::/8</code> work as well.</p><p>UDP does not pass through a web proxy. Publish that port directly.</p><div class="note"><strong>HTTPS is the expensive option.</strong> A handshake costs far more than the announce it protects. For a busy public tracker, offer UDP first.</div>
 </section>
 <section id="kernel">
 <h2>Kernel settings</h2>
@@ -99,6 +112,11 @@ net.ipv4.tcp_max_tw_buckets = 262144</pre></div><ul><li><strong>File descriptors
 <section id="firewall">
 <h2>Firewall</h2>
 <p>Open the port for TCP <em>and</em> UDP. Forgetting the second one goes unnoticed, because clients quietly fall back to HTTP.</p>
+</section>
+<section id="addresses">
+<h2>Several addresses</h2>
+<p>On a server with more than one address, set <code>BT_BIND</code>. Otherwise the kernel picks the address that a UDP answer comes from, and a client that asked a different one throws the answer away. IPv6 machines often have several without anybody having asked for them.</p><div class="code"><div class="code-head"><span class="dots"><i></i><i></i><i></i></span><span class="name">environment</span></div>
+<pre data-lang="text">BT_BIND=203.0.113.5,2001:db8::5</pre></div>
 </section>
 <section id="updates">
 <h2>Updates and restarts</h2>

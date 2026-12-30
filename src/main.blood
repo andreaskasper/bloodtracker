@@ -34,6 +34,33 @@ priv fn env_access() -> AccessSource needs { std.sys.Env } fails { BadConfig } {
     }
 }
 
+/// The addresses to listen on, at most one per family.
+priv struct Bind { v4: Option<std.sys.IpAddr>, v6: Option<std.sys.IpAddr>, named: bool }
+
+/// `BT_BIND`. Matters on a machine with several addresses: a UDP answer from an unbound socket
+/// leaves from the first address, and a client that asked another one throws it away.
+priv fn env_bind(with_v6: bool) -> Bind needs { std.sys.Env } fails { BadConfig } {
+    let .Some(raw) = std.sys.Env.var("BT_BIND") else {
+        return Bind {
+            v4: .Some(std.sys.SocketAddr.unspecified(0u16).ip()),
+            v6: if with_v6 { .Some(std.sys.SocketAddr.unspecified_v6(0u16).ip()) } else { .None },
+            named: false,
+        }
+    }
+    let bind = Bind { v4: .None, v6: .None, named: true }
+    for part in raw.split(",") {
+        let ip = std.sys.IpAddr.parse(part.trim()) catch { std.Malformed { .. } => fail BadConfig { name: "BT_BIND", value: raw.clone() } }
+        if std.sys.SocketAddr.from_ip(ip, 0u16).is_v6() {
+            if !with_v6 || bind.v6 is .Some(_) { fail BadConfig { name: "BT_BIND", value: raw.clone() } }
+            bind.v6 = .Some(ip)
+        } else {
+            if bind.v4 is .Some(_) { fail BadConfig { name: "BT_BIND", value: raw.clone() } }
+            bind.v4 = .Some(ip)
+        }
+    }
+    bind
+}
+
 /// What a thread takes along.
 priv linear struct Job { world: std.sync.Shared<World>, sockets: Sockets, tracker: Tracker, max_conns: u64 }
 
@@ -85,6 +112,7 @@ priv fn run() needs {
     let port: u16 = env_number("BT_PORT", 6_969, 1, 65_535)?.to_u16()
     let with_udp: bool = env_number("BT_UDP", 1, 0, 1)? == 1
     let with_v6: bool = env_number("BT_IPV6", 1, 0, 1)? == 1
+    let bind = env_bind(with_v6)?
     let access = env_access()?
 
     let key = std.crypto.SipKey.random()?
@@ -94,21 +122,23 @@ priv fn run() needs {
 
     // All sockets first: a port that is taken should stop the start, not one thread.
     let sockets: Vec<Sockets> = []
-    let v6_works: bool = with_v6
     for i in 0..threads {
-        let any4 = std.sys.SocketAddr.unspecified(port)
-        let any6 = std.sys.SocketAddr.unspecified_v6(port)
-        let mine = Sockets { tcp4: open_tcp(any4, threads > 1)?, udp4: -1, tcp6: -1, udp6: -1 }
-        if with_udp { mine.udp4 = open_udp(any4, threads > 1)? }
-        if v6_works {
-            mine.tcp6 = open_tcp(any6, threads > 1) catch { e => {
-                if i > 0 { fail e }
-                v6_works = false
+        let mine = Sockets { tcp4: -1, udp4: -1, tcp6: -1, udp6: -1 }
+        if bind.v4 is .Some(ip) {
+            let addr = std.sys.SocketAddr.from_ip(ip, port)
+            mine.tcp4 = open_tcp(addr, threads > 1)?
+            if with_udp { mine.udp4 = open_udp(addr, threads > 1)? }
+        }
+        if bind.v6 is .Some(ip) {
+            let addr = std.sys.SocketAddr.from_ip(ip, port)
+            mine.tcp6 = open_tcp(addr, threads > 1) catch { e => {
+                if i > 0 || bind.named { fail e }
+                bind.v6 = .None
                 say("no IPv6 here (${e.kind}), continuing with IPv4")
                 -1
             } }
+            if mine.tcp6 >= 0 && with_udp { mine.udp6 = open_udp(addr, threads > 1)? }
         }
-        if v6_works && with_udp { mine.udp6 = open_udp(any6, threads > 1)? }
         sockets.push(mine)
     }
     let signals = std.sys.Signals.open([.Int, .Term, .Hup])?
@@ -133,7 +163,7 @@ priv fn run() needs {
             },
         }
     }
-    say("listening on port $port (http${if with_udp { ", udp" } else { "" }}, ipv4${if v6_works { ", ipv6" } else { "" }}, $threads thread${if threads > 1 { "s" } else { "" }})")
+    say("listening on port $port (http${if with_udp { ", udp" } else { "" }}${if bind.v4 is .Some(_) { ", ipv4" } else { "" }}${if bind.v6 is .Some(_) { ", ipv6" } else { "" }}, $threads thread${if threads > 1 { "s" } else { "" }})")
 
     // This thread only keeps house, so that expiring peers never delays an answer.
     let turn: u64 = 0

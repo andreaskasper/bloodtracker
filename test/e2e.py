@@ -4,7 +4,7 @@
     pip install libtorrent prometheus_client
     python3 test/e2e.py build/bloodtracker
 """
-import http.client, os, signal, socket, subprocess, sys, tempfile, time, traceback, urllib.request
+import http.client, multiprocessing, os, signal, socket, subprocess, sys, tempfile, time, traceback, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
 import libtorrent as lt
@@ -56,7 +56,7 @@ def swarm_download(url):
         end = time.time() + 20
         while count(*seeders) == before[0] and time.time() < end:
             time.sleep(0.2)
-        assert count(*seeders) == before[0] + 1, "the seeder did not announce"
+        assert count(*seeders) == before[0] + 1, (before, metrics())
         leecher = lt.session({**base, "listen_interfaces": "127.0.0.1:16882"})
         h = leecher.add_torrent({"ti": info, "save_path": dst})
         end = time.time() + 40
@@ -68,6 +68,31 @@ def swarm_download(url):
         while count(*completed) == before[1] and time.time() < end:
             time.sleep(0.2)
         assert count(*completed) == before[1] + 1
+
+
+def swarm(url):
+    """`swarm_download` in a process of its own: libtorrent keeps UDP connection ids across sessions,
+    and those of an earlier tracker are worthless."""
+    p = multiprocessing.get_context("fork").Process(target=swarm_download, args=(url,))
+    p.start(), p.join()
+    assert p.exitcode == 0, f"no download through {url}"
+
+
+def bound_address():
+    """On a machine with several addresses the UDP answer has to come from the one that was asked."""
+    with tempfile.TemporaryFile("w+") as log:
+        env = {**os.environ, "BT_PORT": str(PORT + 1), "BT_BIND": "127.0.0.2"}
+        p = subprocess.Popen([sys.argv[1]], env=env, stderr=log)
+        try:
+            time.sleep(0.5)
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.settimeout(3)
+            s.sendto((0x41727101980).to_bytes(8, "big") + bytes(7) + b"\x01", ("127.0.0.2", PORT + 1))
+            answer, sender = s.recvfrom(100)
+            assert len(answer) == 16 and sender[0] == "127.0.0.2", sender
+            assert socket.socket().connect_ex(("127.0.0.1", PORT + 1)) != 0
+        finally:
+            p.kill(), p.wait()
 
 
 def hostile_connections():
@@ -149,6 +174,7 @@ def refuses_bad_settings():
         f.write("# ok\nnot a hash\n")
         f.flush()
         for env, word in [({"BT_PORT": "x"}, "BT_PORT"), ({"BT_ALLOWLIST": f.name}, "line 2"),
+                          ({"BT_BIND": "127.0.0.1,10.0.0.1"}, "BT_BIND"), ({"BT_BIND": "localhost"}, "BT_BIND"),
                           ({"BT_ALLOWLIST": "a", "BT_BLOCKLIST": "b"}, "BT_BLOCKLIST")]:
             bad = subprocess.run([sys.argv[1]], env={**os.environ, **env}, capture_output=True, text=True, timeout=5)
             assert bad.returncode == 2 and word in bad.stderr, (env, bad)
@@ -198,9 +224,9 @@ def main():
     refuses_bad_settings()
     print("ok: bad settings stop the start")
     with Tracker() as t:
-        swarm_download(BASE + "/announce")
+        swarm(BASE + "/announce")
         print("ok: libtorrent download over HTTP")
-        swarm_download(f"udp://127.0.0.1:{PORT}/announce")
+        swarm(f"udp://127.0.0.1:{PORT}/announce")
         assert metrics()[("bloodtracker_requests_total", "udp")] >= 4
         print("ok: libtorrent download over UDP")
         get(announce(1, port=80, left=0), {"X-Forwarded-For": "1.2.3.4"})
@@ -217,6 +243,8 @@ def main():
         assert m[("bloodtracker_torrents",)] >= 500
         print("ok: metrics parse, no leaked connections")
     print("ok: clean exit on SIGTERM")
+    bound_address()
+    print("ok: answers from the address it is bound to")
     access_list()
     print("ok: access list, reloaded while running")
     with Tracker(BT_THREADS="3") as t:
@@ -226,7 +254,7 @@ def main():
         assert m[("bloodtracker_threads",)] == 3
         assert m[("bloodtracker_announces_total", "update")] == 40_000, m
         assert m[("bloodtracker_peers", "seeder")] + m[("bloodtracker_peers", "leecher")] == 500 * 32
-        swarm_download(f"udp://127.0.0.1:{PORT}/announce")
+        swarm(f"udp://127.0.0.1:{PORT}/announce")
         print("ok: three threads, one swarm, nothing lost")
 
 

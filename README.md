@@ -60,7 +60,13 @@ a shared VM move by 20 % between runs; repeat them on your machine with
 `test/bench/run.sh build/bloodtracker`. A UDP answer takes about 2,200
 instructions from packet to packet, an HTTP answer about 4,400.
 
-@@THREADS@@
+More threads help as long as there are free cores. On GitHub's runners with four
+cores, two of them busy with generating the load:
+
+| | UDP, 1 thread | UDP, 2 threads | HTTP kept open, 1 | HTTP kept open, 2 |
+| --- | ---: | ---: | ---: | ---: |
+| ARM (`ubuntu-24.04-arm`) | 348,000 | 629,000 | 188,000 | 380,000 |
+| AMD EPYC 7763 | 132,000 | 229,000 | 112,000 | 175,000 |
 
 What makes the difference:
 
@@ -115,6 +121,7 @@ with a message instead of being replaced.
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `BT_PORT` | `6969` | TCP and UDP port, on all addresses |
+| `BT_BIND` | all addresses | One IPv4 and/or one IPv6 address to listen on, comma separated. Set it on a server with several addresses, or UDP answers may leave from the wrong one. |
 | `BT_THREADS` | `1` | Threads that answer requests. One is plenty for most trackers. |
 | `BT_UDP` | `1` | `0` turns UDP off |
 | `BT_IPV6` | `1` | `0` turns IPv6 off. Without IPv6 on the machine it is skipped by itself. |

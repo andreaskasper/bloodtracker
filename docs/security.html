@@ -41,7 +41,7 @@
 <aside class="toc">
     <strong>On this page</strong>
     <a href="#status">State of things</a>
-    <a href="#open">It is an open tracker</a>
+    <a href="#open">It is open by default</a>
     <a href="#data">What it knows</a>
     <a href="#defences">Defences</a>
     <a href="#limits">Known limits</a>
@@ -56,8 +56,8 @@
 <div class="note warn"><strong>Pre-alpha language.</strong> The Blood project says that its ownership checker still accepts some unsafe programs. Apart from one direct system call the tracker uses safe code only, but the guarantee behind that is not finished. Run it as an unprivileged user in a container, as the compose file does.</div>
 </section>
 <section id="open">
-<h2>It is an open tracker</h2>
-<p>Everybody can announce every hash. The tracker sees 20 bytes and cannot tell a Linux image from anything else. There is no allow list yet. Depending on where you live, running an open tracker on the internet can bring you mail from lawyers; use it on a private network, or be prepared.</p>
+<h2>It is open by default</h2>
+<p>Without a list, everybody can announce every hash. The tracker sees 20 bytes and cannot tell a Linux image from anything else. Depending on where you live, running an open tracker on the internet can bring you mail from lawyers. For the open internet, set <a href="docs.html#lists"><code>BT_ALLOWLIST</code></a>: then the tracker knows only the torrents that you put on the list.</p>
 </section>
 <section id="data">
 <h2>What it knows</h2>
@@ -69,14 +69,14 @@
 <tr><td>Filling the memory with invented torrents or peers</td><td><code>BT_MAX_TORRENTS</code> and <code>BT_MAX_PEERS_PER_TORRENT</code>. Known peers keep working when a limit is reached.</td></tr>
 <tr><td>Announcing somebody else</td><td>The <code>ip</code> parameter is ignored, and <code>X-Forwarded-For</code> counts only from trusted proxies.</td></tr>
 <tr><td>Using UDP to flood a third party</td><td>Without a connection id, which only the real owner of an address receives, there is no answer beyond 16 bytes for 16.</td></tr>
-<tr><td>Forcing hash collisions</td><td>The index uses SipHash with a random key per start.</td></tr>
+<tr><td>Forcing hash collisions</td><td>The index uses SipHash with a random key per start. The same key decides which store a torrent goes to, so nobody can fill one on purpose.</td></tr>
 <tr><td>Slow or stalled HTTP connections</td><td>15 seconds for a complete request. Trickling bytes does not extend it.</td></tr>
 <tr><td>Oversized or malformed requests</td><td>8 KiB per request, no bodies. Values are checked before use, and random input is part of the tests.</td></tr>
 </tbody></table></div>
 </section>
 <section id="limits">
 <h2>Known limits</h2>
-<ul><li>One address can announce many ports and take up places in a swarm.</li><li>There is no rate limit per address. Use the firewall.</li><li><code>/metrics</code> is public unless a proxy or firewall blocks it.</li></ul>
+<ul><li>One address can announce many ports and take up places in a swarm. With IPv6, one network has more addresses than anybody can count.</li><li>There is no rate limit per address. Use the firewall.</li><li><code>/metrics</code> is public unless a proxy or firewall blocks it.</li></ul>
 </section>
 <section id="report">
 <h2>Reporting a problem</h2>

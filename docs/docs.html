@@ -42,6 +42,7 @@
     <strong>On this page</strong>
     <a href="#quick-start">Quick start</a>
     <a href="#settings">Settings</a>
+    <a href="#lists">Allow list and block list</a>
     <a href="#announce">Announce</a>
     <a href="#scrape">Scrape</a>
     <a href="#udp">UDP</a>
@@ -67,16 +68,29 @@ blood build --release --lto full -o ../build/bloodtracker
 <section id="settings">
 <h2>Settings</h2>
 <p>Environment variables, all optional. A value that makes no sense stops the start with exit code 2 and names the variable.</p><div class="table-wrap"><table><thead><tr><th>Variable</th><th>Default</th><th>Meaning</th></tr></thead><tbody>
-<tr><td><code>BT_PORT</code></td><td><code>6969</code></td><td>TCP and UDP port, on all IPv4 addresses.</td></tr>
+<tr><td><code>BT_PORT</code></td><td><code>6969</code></td><td>TCP and UDP port, on all addresses.</td></tr>
+<tr><td><code>BT_BIND</code></td><td>all addresses</td><td>One IPv4 and/or one IPv6 address to listen on, comma separated. See <a href="deploy.html#addresses">Several addresses</a>.</td></tr>
+<tr><td><code>BT_THREADS</code></td><td><code>1</code></td><td>Threads that answer requests, up to 256. See <a href="deploy.html#threads">how many</a>.</td></tr>
 <tr><td><code>BT_UDP</code></td><td><code>1</code></td><td><code>0</code> turns UDP off.</td></tr>
+<tr><td><code>BT_IPV6</code></td><td><code>1</code></td><td><code>0</code> turns IPv6 off. Without IPv6 on the machine the tracker says so and goes on with IPv4.</td></tr>
+<tr><td><code>BT_ALLOWLIST</code></td><td>&mdash;</td><td>File with the only torrents to track. See <a href="#lists">Allow list and block list</a>.</td></tr>
+<tr><td><code>BT_BLOCKLIST</code></td><td>&mdash;</td><td>File with torrents not to track. Only one of the two can be set.</td></tr>
 <tr><td><code>BT_INTERVAL</code></td><td><code>1800</code></td><td>Seconds between announces, 10 to 86400. Each answer varies by up to 1/16.</td></tr>
 <tr><td><code>BT_MIN_INTERVAL</code></td><td>half the interval</td><td>Shortest interval a client may use.</td></tr>
 <tr><td><code>BT_PEER_TTL</code></td><td>1.5 intervals</td><td>Seconds until a silent peer is dropped. Has to exceed the longest interval that can be handed out.</td></tr>
-<tr><td><code>BT_MAX_TORRENTS</code></td><td><code>1000000</code></td><td>New torrents are refused beyond this.</td></tr>
+<tr><td><code>BT_MAX_TORRENTS</code></td><td><code>1000000</code></td><td>New torrents are refused beyond about this many. The limit is divided among 64 stores.</td></tr>
 <tr><td><code>BT_MAX_PEERS_PER_TORRENT</code></td><td><code>20000</code></td><td>New peers of a torrent are refused beyond this.</td></tr>
 <tr><td><code>BT_MAX_CONNECTIONS</code></td><td><code>900</code></td><td>HTTP connections waiting at the same time. Has to stay below <code>ulimit -n</code>.</td></tr>
 <tr><td><code>BT_TRUSTED_PROXIES</code></td><td>&mdash;</td><td>Addresses or networks whose <code>X-Forwarded-For</code> counts, comma separated.</td></tr>
 </tbody></table></div>
+</section>
+<section id="lists">
+<h2>Allow list and block list</h2>
+<p>One <code>info_hash</code> per line, as 40 hexadecimal digits. The 64 digits of a v2 hash work too and are shortened the way clients do it. <code>#</code> starts a comment.</p><div class="code"><div class="code-head"><span class="dots"><i></i><i></i><i></i></span><span class="name">allow.txt</span></div>
+<pre data-lang="text"># Debian 13.2 netinst amd64
+0123456789abcdef0123456789abcdef01234567</pre></div><p>After a change, send <code>SIGHUP</code>. The tracker reads the file again while it keeps answering:</p><div class="code"><div class="code-head"><span class="dots"><i></i><i></i><i></i></span><span class="name">shell</span></div>
+<pre data-lang="shell">docker compose kill -s HUP bloodtracker
+sudo systemctl reload bloodtracker</pre></div><p>Torrents that are no longer allowed are dropped at once. If a line is wrong, the log names it and the old list stays in force; at the start, a wrong line stops the tracker. Clients that ask for another torrent get the failure reason <code>torrent not allowed on this tracker</code>, and an interval so that they do not hurry back.</p>
 </section>
 <section id="announce">
 <h2>Announce</h2>
@@ -86,7 +100,7 @@ blood build --release --lto full -o ../build/bloodtracker
 <tr><td><code>left</code></td><td><code>0</code> makes the peer a seeder. Anything else, or nothing, a leecher.</td></tr>
 <tr><td><code>event</code></td><td><code>started</code>, <code>completed</code>, <code>stopped</code>, <code>paused</code> or empty.</td></tr>
 <tr><td><code>numwant</code></td><td>Peers wanted. 50 by default, 200 at most: that many still fit into one packet.</td></tr>
-</tbody></table></div><p><code>ip</code> is ignored on purpose: a client can only announce the address it comes from. Seeders receive leechers only. Peers always come in compact form (BEP 23).</p><div class="note"><strong>Failures are a 200.</strong> A refused request gets a bencoded <code>failure reason</code> together with an interval. Some clients answer an HTTP error by asking again at once, forever; this way they wait.</div>
+</tbody></table></div><p><code>ip</code> is ignored on purpose: a client can only announce the address it comes from. Seeders receive leechers only. Peers always come in compact form (BEP 23, BEP 7): clients on IPv4 get IPv4 peers, clients on IPv6 get IPv6 peers.</p><div class="note"><strong>Failures are a 200.</strong> A refused request gets a bencoded <code>failure reason</code> together with an interval. Some clients answer an HTTP error by asking again at once, forever; this way they wait.</div>
 </section>
 <section id="scrape">
 <h2>Scrape</h2>
@@ -94,7 +108,7 @@ blood build --release --lto full -o ../build/bloodtracker
 </section>
 <section id="udp">
 <h2>UDP</h2>
-<p>BEP 15 on the same port number. A client connects first and gets an id that is valid for two to four minutes and only for its address. The tracker derives it from a secret instead of storing it, so waiting clients cost no memory. Requests with a wrong id are dropped without an answer.</p>
+<p>BEP 15 on the same port number. A client connects first and gets an id that is valid for two to four minutes and only for its address. The tracker derives it from a secret instead of storing it, so waiting clients cost no memory. Requests with a wrong id are dropped without an answer. Over IPv6 an answer holds 74 peers at most, so that it still fits into one packet.</p>
 </section>
 <section id="metrics">
 <h2>Metrics</h2>
@@ -102,7 +116,7 @@ blood build --release --lto full -o ../build/bloodtracker
 <tr><td><code>requests_total{protocol}</code></td><td>counter</td><td>Requests answered over <code>http</code> and <code>udp</code>.</td></tr>
 <tr><td><code>announces_total{event}</code></td><td>counter</td><td>Accepted announces: <code>update</code>, <code>started</code>, <code>completed</code>, <code>stopped</code>.</td></tr>
 <tr><td><code>scrapes_total</code></td><td>counter</td><td>Answered scrapes.</td></tr>
-<tr><td><code>rejected_total{reason}</code></td><td>counter</td><td><code>invalid</code> requests, and new peers or torrents refused because the tracker is <code>full</code>.</td></tr>
+<tr><td><code>rejected_total{reason}</code></td><td>counter</td><td><code>invalid</code> requests, new peers or torrents refused because the tracker is <code>full</code>, and torrents <code>denied</code> by a list.</td></tr>
 <tr><td><code>udp_dropped_total</code></td><td>counter</td><td>Datagrams without a valid shape or connection id.</td></tr>
 <tr><td><code>torrents</code></td><td>gauge</td><td>Torrents tracked.</td></tr>
 <tr><td><code>peers{role}</code></td><td>gauge</td><td><code>seeder</code> and <code>leecher</code>.</td></tr>
@@ -111,27 +125,25 @@ blood build --release --lto full -o ../build/bloodtracker
 <tr><td><code>connections_open</code></td><td>gauge</td><td>HTTP connections that are waiting. Those answered at once never show up here.</td></tr>
 <tr><td><code>connections_accepted_total</code></td><td>counter</td><td>TCP connections accepted.</td></tr>
 <tr><td><code>connections_refused_total</code></td><td>counter</td><td>TCP connections closed at the limit.</td></tr>
+<tr><td><code>threads</code></td><td>gauge</td><td>Threads that answer requests.</td></tr>
 <tr><td><code>uptime_seconds</code></td><td>gauge</td><td>Seconds since the start.</td></tr>
 </tbody></table></div><div class="code"><div class="code-head"><span class="dots"><i></i><i></i><i></i></span><span class="name">prometheus.yml</span></div>
 <pre data-lang="yaml">scrape_configs:
   - job_name: bloodtracker
     static_configs:
-      - targets: ["tracker.example.com:6969"]</pre></div><p>Worth an alert: <code>rejected_total{reason="full"}</code> or <code>connections_refused_total</code> going up at all.</p>
+      - targets: ["tracker.example.com:6969"]</pre></div><p>Worth an alert: <code>rejected_total{reason="full"}</code> or <code>connections_refused_total</code> going up at all. Each thread publishes its counters twice a second.</p>
 </section>
 <section id="memory">
 <h2>Memory</h2>
-<p>A peer takes 8 bytes, a torrent about 100. With growing lists and the index, 20,000 torrents with 2 million peers came to 31 MB in total. Idle, the process uses 2.3 MB.</p><p>Nothing is stored on disk. After a restart, peers return with their next announce, within one interval.</p>
+<p>A peer takes 8 bytes with an IPv4 address and 20 with an IPv6 address, a torrent about 300 with its entry in the index. A million torrents with one peer each need about 300 MB. With growing lists and the index, 20,000 torrents with 2 million peers came to 33 MB in total. Idle, the process uses 2.6 MB.</p><p>Nothing is stored on disk. After a restart, peers return with their next announce, within one interval.</p>
 </section>
 <section id="testing">
 <h2>Tests and benchmarks</h2>
 <div class="code"><div class="code-head"><span class="dots"><i></i><i></i><i></i></span><span class="name">from the repository root</span></div>
 <pre data-lang="shell">(cd src &amp;&amp; blood test)
 pip install libtorrent prometheus_client
-python3 test/e2e.py build/bloodtracker</pre></div><p>The unit tests include a randomised comparison of the peer store with a plain list, and one that throws broken input at the parser. The end-to-end test has two real clients find each other through the tracker over HTTP, then over UDP.</p><div class="code"><div class="code-head"><span class="dots"><i></i><i></i><i></i></span><span class="name">benchmarks</span></div>
-<pre data-lang="shell">clang -O3 -o http_load test/bench/http_load.c
-clang -O3 -o udp_load test/bench/udp_load.c
-./http_load 6969 64 10 1   # port, connections, seconds, keep-alive
-./udp_load 6969 4 64 10    # port, sockets, requests in flight, seconds</pre></div>
+python3 test/e2e.py build/bloodtracker</pre></div><p>The unit tests include a randomised comparison of the peer store with a plain list, and one that throws broken input at the parser. The end-to-end test has two real clients find each other through the tracker over HTTP, then over UDP. It also passes with the address and thread sanitizers.</p><div class="code"><div class="code-head"><span class="dots"><i></i><i></i><i></i></span><span class="name">benchmarks</span></div>
+<pre data-lang="shell">test/bench/run.sh build/bloodtracker</pre></div>
 </section>
   </div>
 </main>

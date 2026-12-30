@@ -51,19 +51,19 @@
 <h1 style="font-size:clamp(1.9rem,4vw,2.6rem)">Roadmap</h1>
 <p class="lede">One question decides here: does it make the tracker faster or more useful, without making it bigger than it needs to be? Nothing below is a promise.</p>
 <h2>Done</h2>
-<ul><li>HTTP and UDP on one port, compact peers, scrape</li><li>Peers in 8 bytes, sorted per torrent</li><li>Prometheus metrics</li><li>Client addresses behind trusted proxies</li><li>Varying intervals, failures that tell clients to wait</li></ul>
+<ul><li>HTTP and UDP on one port, over IPv4 and IPv6, compact peers, scrape</li><li>Allow list and block list, reloaded on a signal</li><li>Several threads that share one set of peers</li><li>Peers in 8 bytes, sorted per torrent</li><li>Prometheus metrics</li><li>Client addresses behind trusted proxies</li><li>Varying intervals, failures that tell clients to wait</li></ul>
 </section>
 <section id="next">
 <h2>Likely next</h2>
-<div class="grid grid-2"><div class="card"><h3>Allow list</h3><p>A file of hashes, reloaded on a signal. The step from an experiment to something for the open internet.</p></div><div class="card"><h3>Several threads</h3><p>One event loop per core, sharing the port. Only the peer store has to be divided.</p></div><div class="card"><h3>Batches for UDP</h3><p>Receiving and sending many datagrams per system call. The kernel takes most of the time now.</p></div><div class="card"><h3>IPv6</h3><p>With separate peer lists, as BEP 7 has it.</p></div></div>
+<div class="grid grid-2"><div class="card"><h3>Published images</h3><p>For amd64 and arm64, so that nobody needs a compiler for a pre-alpha language.</p></div><div class="card"><h3>A limit per address</h3><p>On ports per address and torrent, against peers that do not exist.</p></div></div>
 </section>
 <section id="maybe">
 <h2>Under consideration</h2>
-<ul><li>A limit on ports per address and torrent, against invented peers</li><li>Exchanging peers between several trackers</li><li>Published images for amd64 and arm64</li><li>Saving peers across a restart</li></ul>
+<ul><li>Exchanging peers between several trackers</li><li>Saving peers across a restart</li></ul>
 </section>
 <section id="no">
 <h2>Rejected</h2>
-<ul><li><strong>TLS in the tracker.</strong> Proxies do it better, and Blood&rsquo;s own implementation is unaudited.</li><li><strong>Listing every torrent.</strong> Expensive, and useful mostly to people who collect hashes.</li><li><strong>A web interface.</strong> Prometheus and Grafana exist.</li><li><strong>A database.</strong> Peers are worthless after an hour.</li></ul>
+<ul><li><strong>TLS in the tracker.</strong> Proxies do it better, and Blood&rsquo;s own implementation is unaudited.</li><li><strong>Listing every torrent.</strong> Expensive, and useful mostly to people who collect hashes.</li><li><strong>Invented peers.</strong> Some trackers mix random addresses into their answers, to make lists of addresses worthless as evidence. Those addresses belong to people who have nothing to do with it, clients waste time calling them, and every invented peer takes the place of a real one.</li><li><strong>Batches of UDP packets.</strong> <code>recvmmsg</code> and <code>sendmmsg</code> gained about 3&nbsp;% in a test in C. The time goes into the network stack, not into entering the kernel.</li><li><strong>A web interface.</strong> Prometheus and Grafana exist.</li><li><strong>A database.</strong> Peers are worthless after an hour.</li></ul>
 </section>
   </div>
 </main>

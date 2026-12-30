@@ -4,12 +4,12 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>bloodtracker &mdash; a fast, small BitTorrent tracker</title>
-<meta name="description" content="A BitTorrent tracker written in Blood: HTTP and UDP on one port, Prometheus metrics, two million peers in 31 MB of RAM.">
+<meta name="description" content="A BitTorrent tracker written in Blood: HTTP and UDP on one port, IPv4 and IPv6, Prometheus metrics, two million peers in 33 MB of RAM.">
 <link rel="icon" href="logo.svg">
 <link rel="stylesheet" href="style.css">
 <meta property="og:type" content="website">
 <meta property="og:title" content="bloodtracker &mdash; a fast, small BitTorrent tracker">
-<meta property="og:description" content="A BitTorrent tracker written in Blood: HTTP and UDP on one port, Prometheus metrics, two million peers in 31 MB of RAM.">
+<meta property="og:description" content="A BitTorrent tracker written in Blood: HTTP and UDP on one port, IPv4 and IPv6, Prometheus metrics, two million peers in 33 MB of RAM.">
 <meta property="og:url" content="https://andreaskasper.github.io/bloodtracker/">
 </head>
 <body>
@@ -44,15 +44,15 @@
     <img class="hero-logo" src="logo.svg" alt="bloodtracker logo">
     <div class="pill"><span class="dot"></span> HTTP + UDP &middot; Prometheus &middot; written in Blood &middot; MIT</div>
     <h1>A tracker with<br><span class="grad">a very fast pulse.</span></h1>
-    <p class="lede">bloodtracker introduces BitTorrent peers to each other and does nothing else. HTTP and UDP share one port, everything lives in RAM, and two million peers fit into 31 MB.</p>
+    <p class="lede">bloodtracker introduces BitTorrent peers to each other and does nothing else. HTTP and UDP share one port, over IPv4 and IPv6. Everything lives in RAM, and two million peers fit into 33 MB.</p>
     <div class="cta-row"><a class="btn btn-primary" href="docs.html#quick-start">Get started</a><a class="btn btn-ghost" href="https://github.com/andreaskasper/bloodtracker">Source</a></div>
   </div>
 </section><section>
   <div class="wrap">
     <p class="eyebrow">Measured</p>
-    <h2>One core, no tricks in the numbers</h2>
+    <h2>One thread, no tricks in the numbers</h2>
     <p class="lede" style="margin-bottom:34px">A 2.1 GHz Xeon VM with two cores: the tracker on one, the load generator on the other. 20,000 torrents, 50 peers wanted per announce. The last bar is limited by the load generator, not by the tracker.</p>
-<div class="bars"><div class="bar"><div class="bar-head"><span>UDP announce</span><b>270,000 &ndash; 340,000 / s</b></div><div class="bar-track"><i style="width:100%"></i></div></div><div class="bar"><div class="bar-head"><span>HTTP, connection kept open</span><b>120,000 &ndash; 170,000 / s</b></div><div class="bar-track"><i style="width:48%"></i></div></div><div class="bar"><div class="bar-head"><span>HTTP, new connection each time</span><b>44,000 &ndash; 52,000 / s</b></div><div class="bar-track"><i style="width:16%"></i></div></div></div><p style="margin-top:26px">A shared VM moves these numbers by 20&nbsp;% from run to run. The load generators are in <a href="https://github.com/andreaskasper/bloodtracker/tree/main/test/bench">test/bench</a>, so you can repeat them.</p>
+<div class="bars"><div class="bar"><div class="bar-head"><span>UDP announce</span><b>265,000 &ndash; 305,000 / s</b></div><div class="bar-track"><i style="width:100%"></i></div></div><div class="bar"><div class="bar-head"><span>HTTP, connection kept open</span><b>125,000 &ndash; 165,000 / s</b></div><div class="bar-track"><i style="width:51%"></i></div></div><div class="bar"><div class="bar-head"><span>HTTP, new connection each time</span><b>47,000 &ndash; 51,000 / s</b></div><div class="bar-track"><i style="width:17%"></i></div></div></div><p style="margin-top:26px">A shared VM moves these numbers by 20&nbsp;% from run to run. The load generators are in <a href="https://github.com/andreaskasper/bloodtracker/tree/main/test/bench">test/bench</a>, so you can repeat them.</p>
   </div>
 </section><section style="background:var(--bg-elev);border-block:1px solid var(--border)">
   <div class="wrap">
@@ -62,7 +62,7 @@
 <div class="diagram"><svg viewBox="0 0 900 250" role="img" aria-label="BitTorrent clients send announces over UDP or HTTP to bloodtracker on port 6969, which keeps peers in memory. Prometheus reads the metrics.">
 <defs><marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path class="d-arrow" d="M0 0 L10 5 L0 10 z"/></marker><marker id="arrA" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path class="d-arrow-accent" d="M0 0 L10 5 L0 10 z"/></marker></defs>
 <rect class="d-box" x="14" y="40" width="190" height="90" rx="12"/><text class="d-text" x="109" y="80" text-anchor="middle">BitTorrent clients</text><text class="d-sub" x="109" y="102" text-anchor="middle">every 30 minutes</text>
-<rect class="d-box-accent" x="352" y="28" width="200" height="114" rx="12"/><text class="d-text" x="452" y="68" text-anchor="middle">bloodtracker :6969</text><text class="d-sub" x="452" y="92" text-anchor="middle">parse &middot; look up &middot; copy</text><text class="d-sub" x="452" y="110" text-anchor="middle">one thread</text>
+<rect class="d-box-accent" x="352" y="28" width="200" height="114" rx="12"/><text class="d-text" x="452" y="68" text-anchor="middle">bloodtracker :6969</text><text class="d-sub" x="452" y="92" text-anchor="middle">parse &middot; look up &middot; copy</text><text class="d-sub" x="452" y="110" text-anchor="middle">64 stores, a lock each</text>
 <rect class="d-box" x="696" y="40" width="190" height="90" rx="12"/><text class="d-text" x="791" y="80" text-anchor="middle">RAM</text><text class="d-sub" x="791" y="102" text-anchor="middle">8 bytes per peer</text>
 <rect class="d-box" x="372" y="196" width="160" height="44" rx="10"/><text class="d-text" x="452" y="224" text-anchor="middle">Prometheus</text>
 <path class="d-line-accent" d="M206 70 H348" marker-end="url(#arrA)"/><text class="d-label" x="277" y="60" text-anchor="middle">announce</text>
@@ -89,7 +89,7 @@ cd bloodtracker
 docker compose up -d --build
 curl http://localhost:6969/health</pre></div></div></div><div class="step"><div><h3>Put it into a torrent</h3><p>UDP first. Clients that cannot reach it try the next address.</p><div class="code"><div class="code-head"><span class="dots"><i></i><i></i><i></i></span><span class="name">tracker list</span></div>
 <pre data-lang="text">udp://tracker.example.com:6969/announce
-http://tracker.example.com:6969/announce</pre></div></div></div></div><div class="note warn"><strong>This is an experiment.</strong> Blood is pre-alpha, and its ownership checker has known gaps. The tracker also accepts every torrent that anybody announces. Read <a href="security.html">what that means</a> before you open the port to the world.</div>
+http://tracker.example.com:6969/announce</pre></div></div></div></div><div class="note warn"><strong>This is an experiment.</strong> Blood is pre-alpha, and its ownership checker has known gaps. Without an allow list, the tracker also accepts every torrent that anybody announces. Read <a href="security.html">what that means</a> before you open the port to the world.</div>
   </div>
 </section>
 </main>
