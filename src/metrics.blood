@@ -10,6 +10,9 @@ pub struct Metrics {
     pub announce_completed: u64 = 0,
     pub announce_stopped: u64 = 0,
     pub scrapes: u64 = 0,
+    pub http_requests: u64 = 0,
+    pub udp_requests: u64 = 0,
+    pub udp_dropped: u64 = 0,
     pub rejected_invalid: u64 = 0,
     pub rejected_full: u64 = 0,
     pub peers_returned: u64 = 0,
@@ -31,6 +34,10 @@ priv fn single(mut out: str, name: str, kind: str, help: str, value: u64) {
 
 pub fn render_metrics(m: Metrics, store: Store, uptime_s: u64) -> str {
     let out: str = ""
+    family(mut out, "requests_total", "counter", "Requests answered, by protocol.")
+    out.push("bloodtracker_requests_total{protocol=\"http\"} ${m.http_requests}\n")
+    out.push("bloodtracker_requests_total{protocol=\"udp\"} ${m.udp_requests}\n")
+    single(mut out, "udp_dropped_total", "counter", "Datagrams ignored: malformed or without a valid connection id.", m.udp_dropped)
     family(mut out, "announces_total", "counter", "Accepted announces by event.")
     out.push("bloodtracker_announces_total{event=\"update\"} ${m.announce_update}\n")
     out.push("bloodtracker_announces_total{event=\"started\"} ${m.announce_started}\n")

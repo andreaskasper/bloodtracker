@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Roadmap &middot; bloodtracker</title>
+<meta name="description" content="What bloodtracker can do, what may come next, and what it will not do.">
+<link rel="icon" href="logo.svg">
+<link rel="stylesheet" href="style.css">
+<meta property="og:type" content="website">
+<meta property="og:title" content="Roadmap &middot; bloodtracker">
+<meta property="og:description" content="What bloodtracker can do, what may come next, and what it will not do.">
+<meta property="og:url" content="https://andreaskasper.github.io/bloodtracker/roadmap.html">
+</head>
+<body>
+
+<header class="site-header">
+  <div class="wrap">
+    <a class="brand" href="index.html"><img src="logo.svg" alt=""> bloodtracker</a>
+    <div class="header-actions">
+      <button class="icon-btn nav-toggle" type="button" aria-expanded="false" aria-label="Menu">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 6h18M3 12h18M3 18h18"/></svg>
+      </button>
+      <button class="icon-btn theme-toggle" type="button" aria-label="Switch theme">
+        <svg class="sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>
+        <svg class="moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>
+      </button>
+    </div>
+    <nav class="nav">
+      <a href="index.html">Overview</a>
+      <a href="docs.html">Docs</a>
+      <a href="deploy.html">Deployment</a>
+      <a href="security.html">Security</a>
+      <a href="roadmap.html" aria-current="page">Roadmap</a>
+      <a href="https://github.com/andreaskasper/bloodtracker">GitHub&nbsp;&rarr;</a>
+    </nav>
+  </div>
+</header>
+
+<main class="wrap doc-layout">
+<aside class="toc">
+    <strong>On this page</strong>
+    <a href="#done">Done</a>
+    <a href="#next">Likely next</a>
+    <a href="#maybe">Under consideration</a>
+    <a href="#no">Rejected</a>
+  </aside>
+
+  <div class="doc-body">
+<section id="done">
+<h1 style="font-size:clamp(1.9rem,4vw,2.6rem)">Roadmap</h1>
+<p class="lede">One question decides here: does it make the tracker faster or more useful, without making it bigger than it needs to be? Nothing below is a promise.</p>
+<h2>Done</h2>
+<ul><li>HTTP and UDP on one port, compact peers, scrape</li><li>Peers in 8 bytes, sorted per torrent</li><li>Prometheus metrics</li><li>Client addresses behind trusted proxies</li><li>Varying intervals, failures that tell clients to wait</li></ul>
+</section>
+<section id="next">
+<h2>Likely next</h2>
+<div class="grid grid-2"><div class="card"><h3>Allow list</h3><p>A file of hashes, reloaded on a signal. The step from an experiment to something for the open internet.</p></div><div class="card"><h3>Several threads</h3><p>One event loop per core, sharing the port. Only the peer store has to be divided.</p></div><div class="card"><h3>Batches for UDP</h3><p>Receiving and sending many datagrams per system call. The kernel takes most of the time now.</p></div><div class="card"><h3>IPv6</h3><p>With separate peer lists, as BEP 7 has it.</p></div></div>
+</section>
+<section id="maybe">
+<h2>Under consideration</h2>
+<ul><li>A limit on ports per address and torrent, against invented peers</li><li>Exchanging peers between several trackers</li><li>Published images for amd64 and arm64</li><li>Saving peers across a restart</li></ul>
+</section>
+<section id="no">
+<h2>Rejected</h2>
+<ul><li><strong>TLS in the tracker.</strong> Proxies do it better, and Blood&rsquo;s own implementation is unaudited.</li><li><strong>Listing every torrent.</strong> Expensive, and useful mostly to people who collect hashes.</li><li><strong>A web interface.</strong> Prometheus and Grafana exist.</li><li><strong>A database.</strong> Peers are worthless after an hour.</li></ul>
+</section>
+  </div>
+</main>
+
+<footer class="site-footer">
+  <div class="wrap">
+    <div>&copy; <span data-year>2026</span> <a href="https://github.com/andreaskasper">Andreas Kasper</a> &middot; MIT licensed</div>
+    <nav class="foot-links">
+      <a href="docs.html">Docs</a>
+      <a href="deploy.html">Deployment</a>
+      <a href="security.html">Security</a>
+      <a href="roadmap.html">Roadmap</a>
+      <a href="https://github.com/andreaskasper/bloodtracker">GitHub</a>
+      <a href="https://github.com/andreaskasper/bloodtracker/issues">Issues</a>
+    </nav>
+  </div>
+</footer>
+
+<script src="site.js"></script>
+</body>
+</html>

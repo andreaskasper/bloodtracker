@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Tracks src/package.blood and the Dockerfile.
+  BLOOD_VERSION: "0.0.28"
+
+jobs:
+  test:
+    name: Test on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Blood
+        run: |
+          git clone -q --depth 1 --branch "v$BLOOD_VERSION" https://github.com/anomalyco/blood "$RUNNER_TEMP/blood"
+          sh "$RUNNER_TEMP/blood/tools/install/install.sh" --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Check, test, build
+        working-directory: src
+        run: |
+          blood check
+          blood test
+          blood build --release -o ../build/bloodtracker
+      - name: End to end, with a real client
+        run: |
+          pip install --break-system-packages libtorrent prometheus_client
+          python3 -W ignore test/e2e.py build/bloodtracker
+
+  image:
+    name: Docker image
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - run: docker build -t bloodtracker .
+      - name: Smoke test
+        run: |
+          docker run -d --name bt -p 6969:6969 bloodtracker
+          curl --retry 10 --retry-connrefused --retry-delay 1 -fsS http://127.0.0.1:6969/health
+          docker stop bt

@@ -2,7 +2,7 @@
 """End-to-end check against a built binary, using a real BitTorrent client.
 
     pip install libtorrent prometheus_client
-    python3 tests/e2e.py build/bloodtracker
+    python3 test/e2e.py build/bloodtracker
 """
 import http.client, os, signal, socket, subprocess, sys, tempfile, time, urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -30,8 +30,8 @@ def announce(i, port=6881, left=1, extra=""):
     return f"/announce?info_hash={i:020d}&peer_id={i:020d}&port={port}&left={left}{extra}"
 
 
-def swarm_download():
-    """One client seeds, the other finds it through the tracker alone and downloads."""
+def swarm_download(url, done):
+    """One client seeds, the other finds it through the tracker at `url` alone and downloads."""
     with tempfile.TemporaryDirectory() as tmp:
         src, dst = os.path.join(tmp, "src"), os.path.join(tmp, "dst")
         os.mkdir(src), os.mkdir(dst)
@@ -41,7 +41,7 @@ def swarm_download():
         lt.add_files(fs, os.path.join(src, "file.bin"))
         # A hybrid torrent would announce its v1 and v2 hashes separately.
         ct = lt.create_torrent(fs, flags=lt.create_torrent.v1_only)
-        ct.add_tracker(BASE + "/announce")
+        ct.add_tracker(url)
         lt.set_piece_hashes(ct, src)
         info = lt.torrent_info(ct.generate())
         base = dict(enable_dht=False, enable_lsd=False, enable_upnp=False, enable_natpmp=False,
@@ -49,7 +49,7 @@ def swarm_download():
         seeder = lt.session({**base, "listen_interfaces": "127.0.0.1:16881"})
         seeder.add_torrent({"ti": info, "save_path": src})
         end = time.time() + 20
-        while metrics()[("bloodtracker_peers", "seeder")] < 1 and time.time() < end:
+        while metrics()[("bloodtracker_peers", "seeder")] < done and time.time() < end:
             time.sleep(0.2)
         leecher = lt.session({**base, "listen_interfaces": "127.0.0.1:16882"})
         h = leecher.add_torrent({"ti": info, "save_path": dst})
@@ -59,18 +59,21 @@ def swarm_download():
         assert h.status().is_seeding, "download did not finish"
         assert open(os.path.join(dst, "file.bin"), "rb").read() == data
         end = time.time() + 10
-        while metrics()[("bloodtracker_announces_total", "completed")] < 1 and time.time() < end:
+        while metrics()[("bloodtracker_announces_total", "completed")] < done and time.time() < end:
             time.sleep(0.2)
-        assert metrics()[("bloodtracker_announces_total", "completed")] == 1
+        assert metrics()[("bloodtracker_announces_total", "completed")] == done
 
 
 def hostile_connections():
     s = socket.create_connection(("127.0.0.1", PORT))
     s.sendall(b"\x00\xff garbage\r\n\r\n")
-    assert b" 400 " in s.recv(4096)
+    assert b" 405 " in s.recv(4096)
     s = socket.create_connection(("127.0.0.1", PORT))
     s.sendall(b"GET /" + b"a" * 20000 + b" HTTP/1.1\r\n\r\n")
-    assert b" 414 " in s.recv(4096)
+    try:
+        assert b" 431 " in s.recv(4096)
+    except ConnectionResetError:
+        pass  # Closed before it had read everything we sent.
     half = [socket.create_connection(("127.0.0.1", PORT)) for _ in range(200)]
     for s in half:
         s.sendall(b"GET /ann")
@@ -111,8 +114,12 @@ def main():
                 get("/health"); break
             except OSError:
                 time.sleep(0.1)
-        swarm_download()
-        print("ok: libtorrent download through the tracker")
+        swarm_download(BASE + "/announce", 1)
+        print("ok: libtorrent download over HTTP")
+        before = metrics()[("bloodtracker_requests_total", "http")]
+        swarm_download(f"udp://127.0.0.1:{PORT}/announce", 2)
+        assert metrics()[("bloodtracker_requests_total", "udp")] >= 4 and before > 0
+        print("ok: libtorrent download over UDP")
         get(announce(1, port=80, left=0), {"X-Forwarded-For": "1.2.3.4"})
         assert get(announce(1), {"X-Forwarded-For": "5.6.7.8"}).endswith(b"5:peers6:\x01\x02\x03\x04\x00\x50e")
         print("ok: X-Forwarded-For from a trusted proxy")
@@ -123,7 +130,7 @@ def main():
         rss = next(l for l in open(f"/proc/{p.pid}/status") if l.startswith("VmRSS")).split()[1]
         print(f"ok: load, {rate:.0f} announces/s (limited by this Python client), RSS {int(rss) // 1024} MiB")
         time.sleep(2.5)
-        assert metrics()[("bloodtracker_connections_open",)] == 1, "connections leaked"
+        assert metrics()[("bloodtracker_connections_open",)] == 0, "connections leaked"
         assert m[("bloodtracker_torrents",)] >= 500
         print("ok: metrics parse, no leaked connections")
     finally:

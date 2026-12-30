@@ -1,0 +1,127 @@
+namespace bloodtracker
+
+priv fn test_key() -> std.crypto.SipKey { std.crypto.SipKey.from_bytes([7u8; 16]) }
+
+priv fn hash_n(n: u8) -> Hash20 { Hash20 { raw: [n; 20] } }
+
+/// Announces peer `ip`:1000 and asks for nobody.
+priv fn put(mut s: Store, h: u8, ip: u32, seeder: bool, event: Event, now: u64) -> Counts fails { Full } {
+    let out = std.bytes.Bytes.new()
+    s.announce(hash_n(h), peer_address(ip, 1000), seeder, event, now, 0, mut out)?
+}
+
+/// The addresses that peer `ip`:1000 gets.
+priv fn ask(mut s: Store, h: u8, ip: u32, seeder: bool, now: u64, want: u64) -> Vec<u32> fails { Full } {
+    let out = std.bytes.Bytes.new()
+    let _ = s.announce(hash_n(h), peer_address(ip, 1000), seeder, .Update, now, want, mut out)?
+    let ips: Vec<u32> = []
+    assert out.len() % 6 == 0
+    for i in 0..out.len() / 6 {
+        ips.push(std.bytes.load_u32_be(out, i * 6))
+        assert std.bytes.load_u16_be(out, i * 6 + 4) == 1000
+    }
+    ips
+}
+
+test "a leecher that completes becomes a seeder and counts once" {
+    let s = Store.new(.{}, test_key())
+    assert put(mut s, 1, 1, false, .Started, 0)? == Counts { seeders: 0, leechers: 1, downloaded: 0 }
+    assert put(mut s, 1, 1, true, .Completed, 1)? == Counts { seeders: 1, leechers: 0, downloaded: 1 }
+    assert put(mut s, 1, 1, true, .Completed, 2)? == Counts { seeders: 1, leechers: 0, downloaded: 1 }
+}
+
+test "stopped removes the peer and never creates a torrent" {
+    let s = Store.new(.{}, test_key())
+    let _ = put(mut s, 1, 1, false, .Stopped, 0)?
+    assert s.torrents() == 0
+    let _ = put(mut s, 1, 1, false, .Started, 0)?
+    // It may have finished since: the role in the last message does not matter.
+    let _ = put(mut s, 1, 1, true, .Stopped, 0)?
+    assert s.leechers() == 0 && s.seeders() == 0
+}
+
+test "selection leaves out the asker, and seeders from seeders" {
+    let s = Store.new(.{}, test_key())
+    for i in 1u32..=4 { let _ = put(mut s, 1, i, i <= 2, .Started, 0)? }
+    let for_seeder = ask(mut s, 1, 1, true, 0, 50)?
+    assert for_seeder.len() == 2 && for_seeder.contains(3) && for_seeder.contains(4)
+    let for_leecher = ask(mut s, 1, 3, false, 0, 50)?
+    assert for_leecher.len() == 3 && !for_leecher.contains(3)
+    assert ask(mut s, 1, 3, false, 0, 2)?.len() == 2
+}
+
+test "selection from a large swarm is distinct, complete in number and reaches everyone" {
+    let s = Store.new(.{}, test_key())
+    for i in 1u32..=300 { let _ = put(mut s, 1, i, i % 3 == 0, .Started, 0)? }
+    let seen: Set<u32> = Set.new<u32>()
+    for _ in 0..200 {
+        let got = ask(mut s, 1, 7, false, 0, 50)?
+        assert got.len() == 50
+        let once: Set<u32> = Set.new<u32>()
+        for ip in got {
+            assert ip != 7
+            assert once.insert(ip)
+            let _ = seen.insert(ip)
+        }
+    }
+    assert seen.len() == 299
+}
+
+test "limits refuse new torrents and peers but keep known ones" {
+    let s = Store.new(Limits { max_torrents: 1, max_peers_per_torrent: 1 }, test_key())
+    let _ = put(mut s, 1, 1, false, .Started, 0)?
+    assert (try put(mut s, 2, 1, false, .Started, 0)).is_err()
+    assert (try put(mut s, 1, 2, false, .Started, 0)).is_err()
+    assert (try put(mut s, 1, 1, true, .Completed, 0)).is_ok()
+    assert s.torrents() == 1 && s.seeders() == 1 && s.leechers() == 0
+}
+
+test "peers expire after their time to live, also when the timestamp wraps" (seed: u64) {
+    let s = Store.new(Limits { peer_ttl_s: 80 }, test_key())
+    // 65536 ticks of 8 s is where the 16-bit timestamp starts over.
+    let base: u64 = 65_536 * 8 - 40 + seed * 8
+    let _ = put(mut s, 1, 1, true, .Started, base)?
+    let _ = put(mut s, 2, 2, false, .Started, base + 56)?
+    assert s.expire(base + 80) == 0
+    assert s.expire(base + 104) == 1
+    assert s.torrents() == 1 && s.seeders() == 0 && s.leechers() == 1
+    assert s.counts(hash_n(1)) is .None
+    assert s.counts(hash_n(2)) is .Some(_)
+}
+
+/// One peer as the plain reference model keeps it: a list, searched from the front.
+@derive(Copy)
+priv struct Row { torrent: u8, ip: u32, seeder: bool, seen: u64 }
+
+test "random traffic matches a plain list" (seed: u64, mut t: std.Tape) {
+    let s = Store.new(Limits { peer_ttl_s: 80 }, test_key())
+    let rows: Vec<Row> = []
+    let now: u64 = 0
+    for _ in 0..150 {
+        now += t.pick(3) * TICK_S
+        let torrent: u8 = t.pick(4).to_u8()
+        let ip: u32 = t.pick(6).to_u32() + 1
+        let seeder: bool = t.pick(2) == 1
+        let op: u64 = t.pick(8)
+        if op == 0 {
+            let _ = s.expire(now)
+            rows.retain({ r => r.seen + 80 + TICK_S >= now })
+        } else {
+            let _ = put(mut s, torrent, ip, seeder, if op == 1 { .Stopped } else if op == 2 { .Completed } else { .Update }, now)?
+            rows.retain({ r => r.torrent != torrent || r.ip != ip })
+            if op != 1 { rows.push(Row { torrent, ip, seeder, seen: now }) }
+        }
+        let seeders: u64 = 0
+        for r in rows { if r.seeder { seeders += 1 } }
+        assert s.seeders() == seeders
+        assert s.leechers() == rows.len() - seeders
+        for h in 0u8..4 {
+            let of: Vec<Row> = rows.filter({ r => r.torrent == h })
+            if of.len() == 0 { continue }
+            let got = ask(mut s, h, 99, false, now, 100)?
+            let _ = put(mut s, h, 99, false, .Stopped, now)?
+            assert got.len() == of.len()
+            for r in of { assert got.contains(r.ip) }
+        }
+    }
+}

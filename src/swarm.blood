@@ -1,0 +1,250 @@
+/// The in-memory peer store: no clock, no I/O. Time comes in as seconds.
+///
+/// A peer is one `u64`: address (32 bits), port (16), last announce (16, in steps of
+/// `TICK_S`). Each torrent keeps two sorted lists of them, seeders and leechers, so a lookup is a
+/// binary search over neighbouring memory and picking peers is a plain copy.
+namespace bloodtracker
+
+@derive(Copy, Eq, Show)
+pub enum Event { Update, Started, Completed, Stopped }
+
+@derive(Copy, Eq, Show)
+pub struct Counts { seeders: u64, leechers: u64, downloaded: u64 }
+
+/// What bounds memory: an open tracker accepts any `info_hash` from anyone.
+@derive(Copy)
+pub struct Limits {
+    pub max_torrents: u64 = 1_000_000,
+    pub max_peers_per_torrent: u64 = 20_000,
+    pub peer_ttl_s: u64 = 2_700,
+}
+
+/// The store is full and does not know this torrent or peer yet.
+@derive(Copy, Eq, Show)
+pub struct Full {}
+
+/// Seconds per step of a peer's timestamp. 16 bits of them last six days.
+pub const TICK_S: u64 = 8
+priv const TICKS: u64 = 0xffff
+priv const ADDRESS: u64 = 0xffff_ffff_ffff_0000
+
+priv struct Swarm {
+    hash: Hash20,
+    downloaded: u32,
+    seeders: Vec<u64>,
+    leechers: Vec<u64>,
+}
+
+pub struct Store {
+    priv swarms: Vec<Swarm>,
+    /// `info_hash` to position in `swarms`.
+    priv index: std.SecureMap<Hash20, u32>,
+    priv limits: Limits,
+    priv seeders: u64,
+    priv leechers: u64,
+    /// State of the generator that spreads peer selection.
+    priv rng: u64,
+}
+
+pub fn Store.new(limits: Limits, key: std.crypto.SipKey) -> Store {
+    Store {
+        swarms: [], index: std.SecureMap.with_key<Hash20, u32>(key), limits, seeders: 0, leechers: 0,
+        rng: key.hash13_le(1, 8) | 1,
+    }
+}
+
+pub fn Store.torrents(s: Store) -> u64 { s.swarms.len() }
+pub fn Store.seeders(s: Store) -> u64 { s.seeders }
+pub fn Store.leechers(s: Store) -> u64 { s.leechers }
+
+/// The packed form of a peer without its timestamp.
+@inline
+pub fn peer_address(ip: u32, port: u16) -> u64 { (ip.to_u64() << 32) | (port.to_u64() << 16) }
+
+/// Position of the first entry whose address is not below `address`.
+@inline
+priv fn lower_bound(list: [u64], address: u64) -> u64 {
+    let from: u64 = 0
+    let n: u64 = list.len
+    while n > 0 {
+        let half: u64 = n / 2
+        if list[from + half] < address {
+            from += half + 1
+            n -= half + 1
+        } else {
+            n = half
+        }
+    }
+    from
+}
+
+/// Whether the entry at `at` is the peer `address`.
+@inline
+priv fn is_at(list: [u64], at: u64, address: u64) -> bool {
+    at < list.len && (list[at] & ADDRESS) == address
+}
+
+priv fn insert_at(mut list: Vec<u64>, at: u64, entry: u64) {
+    // Only a position behind the end fails, and `lower_bound` never gives one.
+    let _ = try list.insert_copy(at, entry)
+}
+
+priv fn remove_at(mut list: Vec<u64>, at: u64) {
+    let last: u64 = list.len() - 1
+    list.items.copy_within(at, at + 1, last - at)
+    list.truncate(last)
+}
+
+/// Removes the peer from the list if it is there, and says whether it was.
+priv fn take(mut list: Vec<u64>, address: u64) -> bool {
+    let at: u64 = lower_bound(list, address)
+    if !is_at(list, at, address) { return false }
+    remove_at(mut list, at)
+    true
+}
+
+/// Applies one announce of the peer at `address`, then appends up to `want` other peers to `out`,
+/// six bytes each. A seeder gets leechers only: it has nothing to fetch.
+pub fn Store.announce(
+    mut s: Store, hash: Hash20, address: u64, seeder: bool, event: Event, now_s: u64, want: u64, mut out: std.bytes.Bytes,
+) -> Counts fails { Full } {
+    let at: u64 = 0
+    if s.index.get_cloned(hash) is .Some(i) {
+        at = i.to_u64()
+    } else {
+        if event is .Stopped { return Counts { seeders: 0, leechers: 0, downloaded: 0 } }
+        at = s.swarms.len()
+        if at >= s.limits.max_torrents { fail Full {} }
+        s.index.insert(hash, at.to_u32())
+        s.swarms.push(Swarm { hash, downloaded: 0, seeders: [], leechers: [] })
+    }
+    if event is .Stopped {
+        if take(mut s.swarms[at].leechers, address) { s.leechers -= 1 }
+        else if take(mut s.swarms[at].seeders, address) { s.seeders -= 1 }
+        return s.swarms[at].counts()
+    }
+    let entry: u64 = address | ((now_s / TICK_S) & TICKS)
+    let full: bool = s.swarms[at].seeders.len() + s.swarms[at].leechers.len() >= s.limits.max_peers_per_torrent
+    if seeder {
+        let i: u64 = lower_bound(s.swarms[at].seeders, address)
+        if is_at(s.swarms[at].seeders, i, address) {
+            s.swarms[at].seeders[i] = entry
+        } else {
+            if take(mut s.swarms[at].leechers, address) { s.leechers -= 1 } else if full { fail Full {} }
+            insert_at(mut s.swarms[at].seeders, i, entry)
+            s.seeders += 1
+            // Only here: a repeated `completed` from a peer that already seeds is not another download.
+            if event is .Completed && s.swarms[at].downloaded < std.u32.MAX { s.swarms[at].downloaded += 1 }
+        }
+    } else {
+        let i: u64 = lower_bound(s.swarms[at].leechers, address)
+        if is_at(s.swarms[at].leechers, i, address) {
+            s.swarms[at].leechers[i] = entry
+        } else {
+            if take(mut s.swarms[at].seeders, address) { s.seeders -= 1 } else if full { fail Full {} }
+            insert_at(mut s.swarms[at].leechers, i, entry)
+            s.leechers += 1
+        }
+    }
+    if want > 0 {
+        let r: u64 = s.next_random()
+        if seeder { pick([], s.swarms[at].leechers, address, want, r, mut out) }
+        else { pick(s.swarms[at].seeders, s.swarms[at].leechers, address, want, r, mut out) }
+    }
+    s.swarms[at].counts()
+}
+
+priv fn Swarm.counts(s: Swarm) -> Counts {
+    Counts { seeders: s.seeders.len(), leechers: s.leechers.len(), downloaded: s.downloaded.to_u64() }
+}
+
+/// xorshift64: spreads the load over peers, nothing more.
+pub fn Store.next_random(mut s: Store) -> u64 {
+    let x: u64 = s.rng
+    x ^= x << 13
+    x ^= x >> 7
+    x ^= x << 17
+    s.rng = x
+    x
+}
+
+/// Appends up to `want` entries of `a` followed by `b`, evenly spaced around a ring from a random start, without `me`.
+priv fn pick(a: [u64], b: [u64], me: u64, want: u64, random: u64, mut out: std.bytes.Bytes) {
+    let n: u64 = a.len + b.len
+    if n == 0 { return }
+    // One more than wanted, in case `me` is among them.
+    let tries: u64 = std.num.min<u64>(n, want + 1)
+    // Fixed point with 16 fractional bits. `step` is at least 1.0, so no entry comes up twice.
+    let step: u64 = (n << 16) / tries
+    let ring: u64 = n << 16
+    let at: u64 = random % ring
+    let left: u64 = want
+    for _ in 0..tries {
+        let i: u64 = at >> 16
+        at += step
+        if at >= ring { at -= ring }
+        let p: u64 = if i < a.len { a[i] } else { b[i - a.len] }
+        if (p & ADDRESS) == me { continue }
+        if left == 0 { return }
+        left -= 1
+        out.push_u32_be((p >> 32).to_u32())
+        out.push_u16_be(((p >> 16) & 0xffff).to_u16())
+    }
+}
+
+pub fn Store.counts(s: Store, hash: Hash20) -> Option<Counts> {
+    match s.index.get_cloned(hash) {
+        .Some(i) => .Some(s.swarms[i.to_u64()].counts()),
+        .None => .None,
+    }
+}
+
+/// Drops entries older than `ttl` ticks in one pass, keeping the order, and returns how many.
+priv fn expire_list(mut list: Vec<u64>, now: u64, ttl: u64) -> u64 {
+    let n: u64 = list.len()
+    let kept: u64 = 0
+    for i in 0..n {
+        let p: u64 = list[i]
+        if ((now + 0x1_0000 - (p & TICKS)) & TICKS) <= ttl {
+            list[kept] = p
+            kept += 1
+        }
+    }
+    list.truncate(kept)
+    // Give memory back after a torrent's rush is over.
+    if list.cap() > 32 && kept < list.cap() / 4 {
+        let small = Vec.with_capacity<u64>(kept)
+        for p in list { small.push(p) }
+        list = move small
+    }
+    n - kept
+}
+
+/// Drops peers not heard from within the time to live, then torrents left without peers (and
+/// with them their download count). Returns how many peers went.
+pub fn Store.expire(mut s: Store, now_s: u64) -> u64 {
+    let now: u64 = (now_s / TICK_S) & TICKS
+    let ttl: u64 = s.limits.peer_ttl_s / TICK_S + 1
+    let gone: u64 = 0
+    // Backwards, because a dropped torrent is replaced by the last one.
+    let t: u64 = s.swarms.len()
+    while t > 0 {
+        t -= 1
+        let seeders: u64 = expire_list(mut s.swarms[t].seeders, now, ttl)
+        let leechers: u64 = expire_list(mut s.swarms[t].leechers, now, ttl)
+        s.seeders -= seeders
+        s.leechers -= leechers
+        gone += seeders + leechers
+        if s.swarms[t].seeders.len() + s.swarms[t].leechers.len() == 0 { s.drop_swarm(t) }
+    }
+    gone
+}
+
+priv fn Store.drop_swarm(mut s: Store, at: u64) {
+    let _ = s.index.remove(s.swarms[at].hash)
+    let end: Swarm = s.swarms.pop() catch { std.NotFound { .. } => return }
+    if at != s.swarms.len() {
+        s.index.insert(end.hash, at.to_u32())
+        s.swarms[at] = move end
+    }
+}

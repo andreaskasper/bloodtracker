@@ -1,0 +1,16 @@
+services:
+  bloodtracker:
+    build: .
+    image: bloodtracker
+    # A tracker lives from its clients' addresses. Host networking keeps them intact and saves the
+    # detour through Docker's NAT.
+    network_mode: host
+    environment:
+      BT_PORT: 6969
+      # BT_TRUSTED_PROXIES: 127.0.0.1
+    ulimits:
+      nofile: 65536
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped

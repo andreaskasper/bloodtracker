@@ -1,0 +1,269 @@
+/// The event loop: one thread, one poller, HTTP and UDP on the same port.
+///
+/// Most clients open a connection, announce and close. For them a request costs accept, receive,
+/// send and close: the answer goes out before the poller hears of the connection, and all of them
+/// share one receive and one send buffer. Only a connection that has to wait gets memory of its own.
+namespace bloodtracker
+
+priv const TCP_TOKEN: u64 = 0xffff_ffff_ffff_fff0
+priv const UDP_TOKEN: u64 = 0xffff_ffff_ffff_fff1
+/// How much work one ready socket gets before the others have their turn.
+priv const ACCEPT_BATCH: u64 = 256
+priv const UDP_BATCH: u64 = 256
+priv const EXPIRE_EVERY_MS: u64 = 60_000
+priv const WAIT_MS: u64 = 500
+/// How long a connection may idle, dawdle over a request or leave its answer unread.
+priv const PATIENCE_MS: u64 = 15_000
+
+/// Calls `std` has no form of that returns the peer's address or skips needless options.
+shareable extern service TrackerSys {
+    fn accept4(fd: i32, mut addr: std.os.SockAddrIn, mut len: std.os.SockLen, flags: i32) -> i32 fails { std.os.Errno } = "accept4";
+}
+/// SOCK_NONBLOCK | SOCK_CLOEXEC, the same on x86-64 and arm64.
+priv const ACCEPT_FLAGS: i32 = 0x80800
+
+priv struct Client {
+    fd: i32,
+    ip: u32,
+    /// Counts up when the slot is reused, so a late event cannot reach the next connection.
+    gen: u32,
+    open: bool,
+    /// Close once `unsent` is out.
+    closing: bool,
+    until_ms: u64,
+    /// The start of a request whose rest is still to come.
+    partial: std.bytes.Bytes,
+    /// What the socket did not take. While it is non-empty nothing is read.
+    unsent: std.bytes.Bytes,
+}
+
+pub struct Server {
+    priv poll: std.sys.Poller,
+    priv clients: Vec<Client>,
+    priv free: Vec<u64>,
+    priv max_conns: u64,
+    priv rx: std.bytes.Bytes,
+    priv tx: std.bytes.Bytes,
+}
+
+/// What became of a connection after a turn.
+@derive(Copy, Eq)
+priv enum Turn { Close, Read, Write }
+
+priv fn token_of(slot: u64, gen: u32) -> std.sys.Token { std.sys.Token { raw: (gen.to_u64() << 32) | slot } }
+
+/// Asks for a socket option and carries on without it: these only make things faster.
+priv fn hint(fd: std.os.Fd, level: i32, name: i32, value: i32) needs { std.os.Libc } {
+    let _ = std.os.Libc.setsockopt(fd.borrow().raw_fd(), level, name, std.os.SockOpt { value }, 4u32) catch { std.os.Errno { .. } => 0i32 }
+}
+
+/// Serves `tracker` until SIGINT or SIGTERM.
+pub fn serve(tcp: std.os.Fd, udp: std.os.Fd, with_udp: bool, mut tracker: Tracker, max_conns: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.os.Libc, TrackerSys } fails { std.sys.IoError } {
+    if std.os.linux() {
+        // TCP_DEFER_ACCEPT: hear of a connection only once its request is here.
+        hint(tcp, 6i32, 9i32, 5i32)
+        // SO_RCVBUF: room for bursts of datagrams. The kernel caps it at net.core.rmem_max.
+        hint(udp, 1i32, 8i32, 4_194_304i32)
+    }
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer signals.close() ?? ()
+    std.sys.Net.set_nonblocking(tcp, true)?
+    let s = Server {
+        poll: std.sys.Poll.open()?, clients: [], free: [], max_conns,
+        rx: std.bytes.Bytes.with_capacity(65_536), tx: std.bytes.Bytes.with_capacity(65_536),
+    }
+    defer s.close_all()
+    std.sys.Poll.register_fd(mut s.poll, tcp.borrow(), std.sys.Token { raw: TCP_TOKEN }, std.sys.Interest.of(.Readable))?
+    if with_udp {
+        std.sys.Net.set_nonblocking(udp, true)?
+        std.sys.Poll.register_fd(mut s.poll, udp.borrow(), std.sys.Token { raw: UDP_TOKEN }, std.sys.Interest.of(.Readable))?
+    }
+    let ready: Vec<std.sys.PollEvent> = []
+    let checked_ms: u64 = 0
+    let expired_ms: u64 = std.sys.Clock.now() / 1_000_000
+    while true {
+        let _ = std.sys.Poll.wait(mut s.poll, mut ready, .Some(WAIT_MS * 1_000_000))?
+        let now_ms: u64 = std.sys.Clock.now() / 1_000_000
+        tracker.now_s = now_ms / 1000
+        for ev in ready {
+            if ev.token.raw == TCP_TOKEN { s.accept(tcp, mut tracker, now_ms) }
+            else if ev.token.raw == UDP_TOKEN { s.datagrams(udp, mut tracker) }
+            else { s.on_event(mut tracker, ev, now_ms) }
+        }
+        if now_ms >= checked_ms + WAIT_MS {
+            checked_ms = now_ms
+            if std.sys.Signals.try_recv(signals)? is .Some(_) { return }
+            s.drop_overdue(mut tracker, now_ms)
+            if now_ms >= expired_ms + EXPIRE_EVERY_MS {
+                expired_ms = now_ms
+                tracker.expire()
+            }
+        }
+    }
+}
+
+priv fn Server.datagrams(mut s: Server, udp: std.os.Fd, mut tracker: Tracker) needs { std.sys.Net } {
+    for _ in 0..UDP_BATCH {
+        s.rx.clear()
+        let from = std.sys.Net.recv_from(udp, mut s.rx, 2_048) catch { std.sys.IoError { .. } => return }
+        if from.addr.ip() is .V4(ip) {
+            s.tx.clear()
+            if tracker.datagram(s.rx, ip.bits(), mut s.tx) {
+                // A full send buffer loses the answer, as the network may; the client asks again.
+                let _ = std.sys.Net.send_to(udp, from.addr, s.tx) catch { std.sys.IoError { .. } => 0 }
+            }
+        }
+    }
+}
+
+priv fn Server.accept(mut s: Server, listener: std.os.Fd, mut tracker: Tracker, now_ms: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, TrackerSys } {
+    let raw: i32 = listener.borrow().raw_fd()
+    for _ in 0..ACCEPT_BATCH {
+        let addr = std.os.SockAddrIn { len: 0u8, family: 0u8, port: 0u16, addr: 0u32, zero: [0u8; 120] }
+        let len = std.os.SockLen { len: 128u32 }
+        let fd: i32 = TrackerSys.accept4(raw, mut addr, mut len, ACCEPT_FLAGS) catch { std.os.Errno { code } => {
+            if code == std.os.EINTR || code == std.os.ECONNABORTED { continue }
+            // Out of descriptors, for example: the listener stays ready, so pause instead of spinning.
+            if code != std.os.EAGAIN { std.sys.Clock.sleep(std.time.Duration { ns: 20_000_000 }) }
+            return
+        } }
+        if s.clients.len() - s.free.len() >= s.max_conns {
+            tracker.metrics.connections_refused += 1
+            close_raw(fd)
+            continue
+        }
+        let ip: u32 = match (try std.os.sockaddr_decode(addr, len.len)) {
+            .Ok(a) => match a.ip() { .V4(v4) => v4.bits(), _ => 0u32 },
+            .Err(_) => 0u32,
+        }
+        tracker.metrics.connections_accepted += 1
+        // The request is usually here already.
+        let c = Client {
+            fd, ip, gen: 0, open: true, closing: false, until_ms: now_ms + PATIENCE_MS,
+            partial: std.bytes.Bytes.new(), unsent: std.bytes.Bytes.new(),
+        }
+        let turn = receive(mut c, mut tracker, mut s.rx, mut s.tx)
+        if turn is .Close { close_raw(fd) } else { s.keep(move c, turn, mut tracker) }
+    }
+}
+
+/// Hands a connection that is not done to the poller.
+priv fn Server.keep(mut s: Server, move c: Client, turn: Turn, mut tracker: Tracker) needs { std.sys.Net, std.sys.Poll } {
+    let fd: i32 = c.fd
+    let slot: u64 = s.clients.len()
+    if s.free.len() > 0 {
+        slot = s.free[s.free.len() - 1]
+        s.free.truncate(s.free.len() - 1)
+        c.gen = (s.clients[slot].gen + 1u32) & 0x7fff_ffffu32
+        s.clients[slot] = move c
+    } else {
+        s.clients.push(move c)
+    }
+    tracker.metrics.connections_open += 1
+    let ok = try std.sys.Poll.register(mut s.poll, fd, token_of(slot, s.clients[slot].gen), interest_of(turn))
+    if ok.is_err() { s.drop(mut tracker, slot) }
+}
+
+priv fn interest_of(turn: Turn) -> std.sys.Interest {
+    std.sys.Interest.of(if turn is .Write { std.sys.InterestFlag.Writable } else { std.sys.InterestFlag.Readable })
+}
+
+priv fn close_raw(fd: i32) needs { std.sys.Net } { std.sys.Net.close(move std.os.from_raw(fd)) ?? () }
+
+priv fn Server.drop(mut s: Server, mut tracker: Tracker, slot: u64) needs { std.sys.Net, std.sys.Poll } {
+    let fd: i32 = s.clients[slot].fd
+    std.sys.Poll.deregister(mut s.poll, fd) ?? ()
+    close_raw(fd)
+    s.clients[slot].open = false
+    s.clients[slot].partial = std.bytes.Bytes.new()
+    s.clients[slot].unsent = std.bytes.Bytes.new()
+    s.free.push(slot)
+    tracker.metrics.connections_open -= 1
+}
+
+priv fn Server.on_event(mut s: Server, mut tracker: Tracker, ev: std.sys.PollEvent, now_ms: u64) needs { std.sys.Net, std.sys.Poll } {
+    let slot: u64 = ev.token.raw & 0xffff_ffff
+    if slot >= s.clients.len() || !s.clients[slot].open || token_of(slot, s.clients[slot].gen).raw != ev.token.raw { return }
+    let was_writing: bool = s.clients[slot].unsent.len() > 0
+    let answered: u64 = tracker.metrics.http_requests
+    let turn: Turn = if ev.error { .Close } else if was_writing { resume(mut s.clients[slot]) }
+        else { receive(mut s.clients[slot], mut tracker, mut s.rx, mut s.tx) }
+    if turn is .Close {
+        s.drop(mut tracker, slot)
+        return
+    }
+    // Only a finished request earns more time, so trickling bytes does not hold a connection open.
+    if tracker.metrics.http_requests != answered { s.clients[slot].until_ms = now_ms + PATIENCE_MS }
+    if (turn is .Write) != was_writing {
+        let ok = try std.sys.Poll.modify(mut s.poll, s.clients[slot].fd, token_of(slot, s.clients[slot].gen), interest_of(turn))
+        if ok.is_err() { s.drop(mut tracker, slot) }
+    }
+}
+
+/// Reads once and answers every complete request.
+priv fn receive(mut c: Client, mut tracker: Tracker, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> Turn needs { std.sys.Net } {
+    rx.clear()
+    if c.partial.len() > 0 {
+        rx.push_bytes(c.partial)
+        c.partial.clear()
+    }
+    let kept: u64 = rx.len()
+    let f: std.os.Fd = std.os.from_raw(c.fd)
+    defer { let _ = std.os.into_raw(move f) }
+    let got: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(f, mut rx, 16_384)
+    match got {
+        .Ok(n) => if n == 0 { return .Close },
+        .Err(e) => {
+            if !(e.kind is .WouldBlock) { return .Close }
+            c.partial.push_bytes(rx.view_range(0, kept))
+            return .Read
+        },
+    }
+    tx.clear()
+    let at: u64 = 0
+    while at < rx.len() && !c.closing {
+        match parse_request(rx, at) {
+            .Partial => break,
+            .Refused { status } => {
+                if status == 400 { tracker.refuse_malformed(mut tx) } else { write_refusal(mut tx, status) }
+                c.closing = true
+            },
+            .Done { req } => {
+                tracker.respond(rx, req, c.ip, mut tx)
+                c.closing = !req.keep_alive
+                at = req.end
+            },
+        }
+    }
+    if at < rx.len() && !c.closing { c.partial.push_bytes(rx.view_range(at, rx.len())) }
+    if tx.len() == 0 { return .Read }
+    let sent: u64 = std.sys.Net.send_from(f, tx, 0) catch { e => if e.kind is .WouldBlock { 0 } else { return .Close } }
+    if sent < tx.len() {
+        c.unsent.push_bytes(tx.view_range(sent, tx.len()))
+        return .Write
+    }
+    if c.closing { .Close } else { .Read }
+}
+
+/// Sends more of an answer the socket did not take at once.
+priv fn resume(mut c: Client) -> Turn needs { std.sys.Net } {
+    let f: std.os.Fd = std.os.from_raw(c.fd)
+    defer { let _ = std.os.into_raw(move f) }
+    let sent: u64 = std.sys.Net.send_from(f, c.unsent, 0) catch { e => if e.kind is .WouldBlock { 0 } else { return .Close } }
+    c.unsent.consume(sent)
+    if c.unsent.len() > 0 { return .Write }
+    if c.closing { .Close } else { .Read }
+}
+
+priv fn Server.drop_overdue(mut s: Server, mut tracker: Tracker, now_ms: u64) needs { std.sys.Net, std.sys.Poll } {
+    for slot in 0..s.clients.len() {
+        if s.clients[slot].open && now_ms >= s.clients[slot].until_ms { s.drop(mut tracker, slot) }
+    }
+}
+
+priv fn Server.close_all(mut s: Server) needs { std.sys.Net, std.sys.Poll } {
+    for c in s.clients { if c.open { close_raw(c.fd) } }
+    std.sys.Poll.close(mut s.poll) ?? ()
+}

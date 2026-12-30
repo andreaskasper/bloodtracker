@@ -1,0 +1,130 @@
+/// Just enough HTTP/1.x for a tracker: GET requests without a body, read in place.
+namespace bloodtracker
+
+/// The most a request head may take. Real announces stay below 1 KiB; the rest is room for scrapes.
+pub const MAX_HEAD: u64 = 8_192
+
+/// Where a request's parts lie in the received bytes.
+@derive(Copy, Eq, Show)
+pub struct Request {
+    path: std.bytes.Span,
+    query: std.bytes.Span,
+    /// The value of the last `X-Forwarded-For` line, or empty.
+    forwarded: std.bytes.Span,
+    keep_alive: bool,
+    /// Where the next request starts.
+    end: u64,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Parsed {
+    /// More bytes are needed.
+    Partial,
+    /// Close after an answer: 400 for a malformed GET, 405 for other methods, 431 for too much.
+    Refused { status: u16 },
+    Done { req: Request },
+}
+
+@inline
+priv fn span(from: u64, to: u64) -> std.bytes.Span { std.bytes.Span { off: from.to_u32(), len: (to - from).to_u32() } }
+
+@inline
+pub fn slice_of(buf: [u8], s: std.bytes.Span) -> [u8] from { buf } { buf[s.off.to_u64()..s.off.to_u64() + s.len.to_u64()] }
+
+/// Compares ASCII letters without case; `lower` is lower case already.
+priv fn same_word(raw: [u8], lower: [u8]) -> bool {
+    if raw.len != lower.len { return false }
+    for i in 0..raw.len {
+        let b: u8 = raw[i]
+        if (if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }) != lower[i] { return false }
+    }
+    true
+}
+
+/// Reads the request that starts at `from`.
+pub fn parse_request(buf: [u8], from: u64) -> Parsed requires from <= buf.len {
+    let blank: u64 = std.bytes.find(buf, from, buf.len, b"\r\n\r\n")
+    if blank == buf.len {
+        return if buf.len - from >= MAX_HEAD { .Refused { status: 431 } } else { .Partial }
+    }
+    if blank - from > MAX_HEAD { return .Refused { status: 431 } }
+    if !std.bytes.starts_with(buf[from..blank], b"GET ") { return .Refused { status: 405 } }
+    let line: u64 = std.bytes.find_byte(buf, from, blank, '\r')
+    let target: u64 = from + 4
+    // " HTTP/1.x"
+    if line < target + 10 || !std.bytes.eq(buf[line - 9..line - 1], b" HTTP/1.") { return .Refused { status: 400 } }
+    let stop: u64 = line - 9
+    if buf[target] != '/' || std.bytes.find_byte(buf, target, stop, ' ') != stop { return .Refused { status: 400 } }
+    let mark: u64 = std.bytes.find_byte(buf, target, stop, '?')
+    let req = Request {
+        path: span(target, mark),
+        query: if mark < stop { span(mark + 1, stop) } else { span(stop, stop) },
+        forwarded: span(stop, stop),
+        keep_alive: buf[line - 1] != '0',
+        end: blank + 4,
+    }
+    let at: u64 = line + 2
+    while at < blank {
+        let end: u64 = std.bytes.find_byte(buf, at, blank, '\r')
+        // The length of the few names that matter tells them apart from nearly all others.
+        let colon: u64 = std.bytes.find_byte(buf, at, end, ':')
+        let n: u64 = colon - at
+        if n == 10 || n == 14 || n == 15 || n == 17 {
+            let name: [u8] = buf[at..colon]
+            let v: u64 = colon + 1
+            while v < end && (buf[v] == ' ' || buf[v] == '\t') { v += 1 }
+            if n == 10 && same_word(name, b"connection") && v < end {
+                if same_word(buf[v..end], b"close") { req.keep_alive = false }
+                else if same_word(buf[v..end], b"keep-alive") { req.keep_alive = true }
+            } else if n == 15 && same_word(name, b"x-forwarded-for") {
+                req.forwarded = span(std.num.min<u64>(v, end), end)
+            } else if (n == 14 && same_word(name, b"content-length") && !std.bytes.eq(buf[v..end], b"0"))
+                || (n == 17 && same_word(name, b"transfer-encoding")) {
+                // Nothing here takes a body, and guessing where it ends would desynchronise a proxy.
+                return .Refused { status: 400 }
+            }
+        }
+        at = std.num.min<u64>(end + 2, blank)
+    }
+    .Done { req }
+}
+
+@inline
+priv fn hex_digit(b: u8) -> u8 {
+    if b >= '0' && b <= '9' { return b - '0' }
+    let l: u8 = b | 32u8
+    if l >= 'a' && l <= 'f' { l - 'a' + 10u8 } else { 255u8 }
+}
+
+/// Decodes a percent-encoded 20-byte value. A `+` stays a `+`: it is a legal raw byte here.
+pub fn decode_hash(raw: [u8]) -> Option<Hash20> {
+    let out: [u8; 20] = [0u8; 20]
+    let at: u64 = 0
+    for i in 0u64..20 {
+        if at >= raw.len { return .None }
+        let b: u8 = raw[at]
+        if b == '%' {
+            if at + 2 >= raw.len { return .None }
+            let hi: u8 = hex_digit(raw[at + 1])
+            let lo: u8 = hex_digit(raw[at + 2])
+            if (hi | lo) > 15u8 { return .None }
+            out[i] = (hi << 4) | lo
+            at += 3
+        } else {
+            out[i] = b
+            at += 1
+        }
+    }
+    if at == raw.len { .Some(Hash20 { raw: out }) } else { .None }
+}
+
+/// Parses decimal digits; `None` on anything else or on overflow.
+pub fn parse_decimal(raw: [u8]) -> Option<u64> {
+    if raw.len == 0 || raw.len > 19 { return .None }
+    let n: u64 = 0
+    for b in raw {
+        if b < '0' || b > '9' { return .None }
+        n = n * 10 + (b - '0').to_u64()
+    }
+    .Some(n)
+}

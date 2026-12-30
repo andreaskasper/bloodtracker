@@ -29,16 +29,19 @@ priv fn trusted(nets: [Network], ip: u32) -> bool {
 /// The client's address. `X-Forwarded-For` counts only when the connection comes from a trusted
 /// proxy, and is read from the right: everything left of the last trusted hop is client input.
 /// `None` when a trusted proxy forwards something that is not IPv4.
-pub fn client_ip(socket_ip: u32, forwarded: Option<str>, nets: [Network]) -> Option<u32> {
-    if !trusted(nets, socket_ip) { return .Some(socket_ip) }
-    let .Some(list) = forwarded else { return .Some(socket_ip) }
-    let hops = list.split(",")
-    let i: u64 = hops.len()
+pub fn client_ip(socket_ip: u32, forwarded: [u8], nets: [Network]) -> Option<u32> {
+    if nets.len == 0 || forwarded.len == 0 || !trusted(nets, socket_ip) { return .Some(socket_ip) }
+    let end: u64 = forwarded.len
     let ip: u32 = socket_ip
-    while i > 0 {
-        i -= 1
-        ip = try { std.sys.Ipv4Addr.parse(hops[i].trim())?.bits() } catch { std.Malformed { .. } => return .None }
-        if !trusted(nets, ip) { return .Some(ip) }
+    loop {
+        let from: u64 = end
+        while from > 0 && forwarded[from - 1] != ',' { from -= 1 }
+        let a: u64 = from
+        let b: u64 = end
+        while a < b && forwarded[a] == ' ' { a += 1 }
+        while b > a && forwarded[b - 1] == ' ' { b -= 1 }
+        ip = try { std.sys.Ipv4Addr.parse_bytes(forwarded[a..b])?.bits() } catch { std.Malformed { .. } => return .None }
+        if from == 0 || !trusted(nets, ip) { return .Some(ip) }
+        end = from - 1
     }
-    .Some(ip)
 }

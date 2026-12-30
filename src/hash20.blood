@@ -1,0 +1,23 @@
+/// A 20-byte BitTorrent `info_hash`.
+namespace bloodtracker
+
+@derive(Copy, Eq, Show)
+pub struct Hash20 { raw: [u8; 20] }
+
+/// The 20 bytes of `src` from `at`.
+@inline
+pub fn Hash20.at(src: [u8], at: u64) -> Hash20 requires at + 20 <= src.len {
+    let raw: [u8; 20] = [0u8; 20]
+    for i in 0u64..20 { raw[i] = src[at + i] }
+    Hash20 { raw }
+}
+
+/// Keyed, because clients choose their hashes and must not be able to force collisions.
+impl std.SipHash for Hash20 {
+    @inline
+    fn sip_hash(x: Self, key: std.crypto.SipKey) -> u64 {
+        let a: u64 = key.hash13_le(std.bytes.load_u64_le(x.raw, 0), 8)
+        let b: u64 = key.hash13_le(a ^ std.bytes.load_u64_le(x.raw, 8), 8)
+        key.hash13_le(b ^ std.bytes.load_u32_le(x.raw, 16).to_u64(), 8)
+    }
+}

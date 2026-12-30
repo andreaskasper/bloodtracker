@@ -1,0 +1,192 @@
+namespace bloodtracker
+
+priv const HASH: str = "info_hash=%00%01%FFaaaaaaaaaaaaaaaaa"
+priv const PEER: str = "peer_id=-BT0001-123456789012"
+
+priv fn fresh() -> Tracker {
+    Tracker.new(Settings { interval_s: 7, min_interval_s: 3 }, Limits {}, std.crypto.SipKey.from_bytes([7u8; 16]), 100)
+}
+
+/// Runs one raw HTTP request through parser and tracker, as the server does.
+priv fn send(mut t: Tracker, ip: u32, target: str, headers: str) -> std.bytes.Bytes {
+    let text = "GET $target HTTP/1.1\r\nHost: t\r\n$headers\r\n"
+    let out = std.bytes.Bytes.new()
+    if parse_request(text, 0) is .Done { req } { t.respond(text, req, ip, mut out) }
+    out
+}
+
+priv fn has(hay: std.bytes.Bytes, needle: [u8]) -> bool {
+    std.bytes.find(hay, 0, hay.len(), needle) < hay.len()
+}
+
+test "announce answers a sorted bencoded dictionary with compact peers" {
+    let t = fresh()
+    let first = send(mut t, 0x0102_0304, "/announce?$HASH&$PEER&port=6881&left=0&event=started", "")
+    assert has(first, b"\r\n\r\nd8:completei1e10:incompletei0e8:intervali7e12:min intervali3e5:peers0:e")
+    let second = send(mut t, 0x0506_0708, "/announce?$HASH&$PEER&port=258&left=9&event=started", "")
+    assert has(second, b"d8:completei1e10:incompletei1e8:intervali7e12:min intervali3e5:peers6:\x01\x02\x03\x04\x1a\xe1e")
+}
+
+test "bad announces get a failure reason" {
+    let t = fresh()
+    assert has(send(mut t, 1, "/announce", ""), b"14:failure reason33:info_hash missing or not 20 bytes")
+    assert has(send(mut t, 1, "/announce?info_hash=abc&$PEER&port=1", ""), b"info_hash missing")
+    assert has(send(mut t, 1, "/announce?$HASH&$PEER&port=0", ""), b"port missing or invalid")
+    assert has(send(mut t, 1, "/announce?$HASH&$PEER&port=65536", ""), b"port missing or invalid")
+    assert has(send(mut t, 1, "/announce?$HASH&$PEER&port=1&event=nope", ""), b"unknown event")
+    assert t.metrics.rejected_invalid == 5
+    assert t.store.torrents() == 0
+}
+
+test "failures tell the client when to come back" {
+    let t = fresh()
+    assert has(send(mut t, 1, "/announce", ""), b"HTTP/1.1 200")
+    assert has(send(mut t, 1, "/announce", ""), b"not 20 bytes8:intervali7ee")
+}
+
+test "addresses from old torrents work" {
+    let t = fresh()
+    assert has(send(mut t, 1, "/announce.php?$HASH&$PEER&port=1", ""), b"d8:complete")
+    assert has(send(mut t, 1, "/scrape.php?$HASH", ""), b"d5:files")
+}
+
+test "intervals vary, and stay near the setting" {
+    let t = Tracker.new(Settings { interval_s: 1600 }, Limits {}, std.crypto.SipKey.from_bytes([7u8; 16]), 0)
+    let seen: Set<u64> = Set.new<u64>()
+    for _ in 0..200 {
+        let v = t.next_interval()
+        assert v >= 1500 && v <= 1700
+        let _ = seen.insert(v)
+    }
+    assert seen.len() > 50
+}
+
+test "numwant is honoured, and -1 means the default" {
+    let t = fresh()
+    for i in 1u32..=5 { let _ = send(mut t, i, "/announce?$HASH&$PEER&port=1&left=1", "") }
+    assert has(send(mut t, 1, "/announce?$HASH&$PEER&port=1&left=1&numwant=0", ""), b"5:peers0:")
+    assert has(send(mut t, 1, "/announce?$HASH&$PEER&port=1&left=1&numwant=2", ""), b"5:peers12:")
+    assert has(send(mut t, 1, "/announce?$HASH&$PEER&port=1&left=1&numwant=-1", ""), b"5:peers24:")
+}
+
+test "scrape sorts and deduplicates, and refuses to list everything" {
+    let t = fresh()
+    let b = "info_hash=bbbbbbbbbbbbbbbbbbbb"
+    let a = "info_hash=aaaaaaaaaaaaaaaaaaaa"
+    let _ = send(mut t, 1, "/announce?$b&$PEER&port=1&left=0&event=completed", "")
+    let _ = send(mut t, 1, "/announce?$a&$PEER&port=1&left=5", "")
+    let out = send(mut t, 1, "/scrape?$b&$a&$b&info_hash=cccccccccccccccccccc", "")
+    assert has(out, b"\r\n\r\nd5:filesd20:aaaaaaaaaaaaaaaaaaaad8:completei0e10:downloadedi0e10:incompletei1ee20:bbbbbbbbbbbbbbbbbbbbd8:completei1e10:downloadedi1e10:incompletei0eeee")
+    assert has(send(mut t, 1, "/scrape", ""), b"failure reason")
+}
+
+test "forwarded addresses count only from a trusted proxy" {
+    let .Some(net) = Network.parse("10.0.0.0/8") else { assert false; return }
+    let nets = [net]
+    let proxy: u32 = 0x0a00_0001
+    assert client_ip(5, b"1.2.3.4", nets) == Option.Some(5u32)
+    assert client_ip(proxy, b"1.2.3.4", nets) == Option.Some(0x0102_0304u32)
+    assert client_ip(proxy, b"9.9.9.9, 1.2.3.4, 10.0.0.2", nets) == Option.Some(0x0102_0304u32)
+    assert client_ip(proxy, b"2001:db8::1", nets) is .None
+    assert client_ip(proxy, b"", nets) == Option.Some(proxy)
+    assert Network.parse("10.0.0.0/33") is .None
+    assert Network.parse("x") is .None
+}
+
+test "metrics show swarm and request counts" {
+    let t = fresh()
+    let _ = send(mut t, 1, "/announce?$HASH&$PEER&port=1&left=0&event=started", "")
+    let _ = send(mut t, 2, "/announce?$HASH&$PEER&port=1&left=7", "")
+    let _ = send(mut t, 2, "/announce", "")
+    let out = send(mut t, 1, "/metrics", "")
+    assert has(out, b"text/plain; version=0.0.4")
+    assert has(out, b"\nbloodtracker_torrents 1\n")
+    assert has(out, b"\nbloodtracker_peers{role=\"seeder\"} 1\n")
+    assert has(out, b"\nbloodtracker_peers{role=\"leecher\"} 1\n")
+    assert has(out, b"\nbloodtracker_announces_total{event=\"started\"} 1\n")
+    assert has(out, b"\nbloodtracker_rejected_total{reason=\"invalid\"} 1\n")
+}
+
+test "other paths and methods are refused" {
+    let t = fresh()
+    assert has(send(mut t, 1, "/", ""), b"HTTP/1.1 404")
+    assert has(send(mut t, 1, "/health", ""), b"HTTP/1.1 200")
+}
+
+test "the length header matches the body" {
+    let t = fresh()
+    for target in ["/announce?$HASH&$PEER&port=1", "/announce", "/metrics", "/health", "/nope"] {
+        let out = send(mut t, 1, target, "")
+        let body: u64 = std.bytes.find(out, 0, out.len(), b"\r\n\r\n") + 4
+        let at: u64 = std.bytes.find(out, 0, out.len(), b"Content-Length:") + 15
+        let raw = out.to_str_range(at, std.bytes.find_byte(out, at, out.len(), '\r'))?
+        assert std.num.parse_u64(raw.trim())? == out.len() - body
+    }
+}
+
+/// A UDP announce for connection `id`.
+priv fn udp_announce(id: u64, port: u16, left: u64, event: u32, want: u32) -> std.bytes.Bytes {
+    let d = std.bytes.Bytes.new()
+    d.push_u64_be(id)
+    d.push_u32_be(1u32)
+    d.push_u32_be(77u32)
+    d.push_bytes([9u8; 20])
+    d.push_bytes([1u8; 20])
+    d.push_u64_be(0)
+    d.push_u64_be(left)
+    d.push_u64_be(0)
+    d.push_u32_be(event)
+    // An address in the packet must not count.
+    d.push_u32_be(0x0909_0909u32)
+    d.push_u32_be(0u32)
+    d.push_u32_be(want)
+    d.push_u16_be(port)
+    d
+}
+
+priv fn udp_connect(mut t: Tracker, ip: u32) -> u64 {
+    let d = std.bytes.Bytes.new()
+    d.push_u64_be(0x417_2710_1980)
+    d.push_u32_be(0u32)
+    d.push_u32_be(5u32)
+    let out = std.bytes.Bytes.new()
+    assert t.datagram(d, ip, mut out)
+    assert out.len() == 16 && std.bytes.load_u32_be(out, 4) == 5
+    std.bytes.load_u64_be(out, 8)
+}
+
+test "udp: connect, announce and scrape share the store with http" {
+    let t = fresh()
+    let out = std.bytes.Bytes.new()
+    let a = udp_connect(mut t, 1)
+    assert t.datagram(udp_announce(a, 80, 0, 2, 0xffff_ffff), 1, mut out)
+    assert out.len() == 20
+    let b = udp_connect(mut t, 2)
+    out.clear()
+    assert t.datagram(udp_announce(b, 81, 5, 0, 0xffff_ffff), 2, mut out)
+    // action, transaction, interval, leechers, seeders, then peer 0.0.0.1:80
+    assert std.bytes.eq(out, b"\0\0\0\x01\0\0\0\x4d\0\0\0\x07\0\0\0\x01\0\0\0\x01\0\0\0\x01\0\x50")
+    let scrape = std.bytes.Bytes.new()
+    scrape.push_u64_be(b)
+    scrape.push_u32_be(2u32)
+    scrape.push_u32_be(6u32)
+    scrape.push_bytes([9u8; 20])
+    scrape.push_bytes([8u8; 20])
+    out.clear()
+    assert t.datagram(scrape, 2, mut out)
+    assert out.len() == 32
+    assert std.bytes.load_u32_be(out, 8) == 1 && std.bytes.load_u32_be(out, 16) == 1 && std.bytes.load_u32_be(out, 20) == 0
+}
+
+test "udp: a connection id belongs to one address and runs out" {
+    let t = fresh()
+    let out = std.bytes.Bytes.new()
+    let id = udp_connect(mut t, 1)
+    assert !t.datagram(udp_announce(id, 80, 0, 0, 0), 2, mut out)
+    t.now_s += 120
+    assert t.datagram(udp_announce(id, 80, 0, 0, 0), 1, mut out)
+    t.now_s += 120
+    out.clear()
+    assert !t.datagram(udp_announce(id, 80, 0, 0, 0), 1, mut out)
+    assert out.len() == 0 && t.metrics.udp_dropped == 2
+}

@@ -1,0 +1,274 @@
+/// Announce and scrape over [[Store]], for both protocols. No I/O: bytes in, bytes out, and the
+/// server keeps `now_s` current.
+namespace bloodtracker
+
+pub struct Settings {
+    pub interval_s: u64 = 1_800,
+    pub min_interval_s: u64 = 900,
+    pub default_numwant: u64 = 50,
+    /// 200 peers still fit one network packet, over HTTP and UDP alike.
+    pub max_numwant: u64 = 200,
+    pub trusted_proxies: Vec<Network> = [],
+}
+
+pub struct Tracker {
+    pub store: Store,
+    pub settings: Settings,
+    pub metrics: Metrics,
+    pub now_s: u64,
+    priv started_s: u64,
+    /// Signs UDP connection ids.
+    priv key: std.crypto.SipKey,
+    /// Peers of the announce at hand, kept for its memory.
+    priv scratch: std.bytes.Bytes,
+}
+
+/// Why a request gets a `failure reason`.
+@derive(Copy, Eq, Show)
+pub enum Refusal { BadHash, BadPort, BadEvent, NotIpv4, Full }
+
+pub fn Refusal.text(r: Refusal) -> str {
+    match r {
+        .BadHash => "info_hash missing or not 20 bytes",
+        .BadPort => "port missing or invalid",
+        .BadEvent => "unknown event",
+        .NotIpv4 => "only IPv4 is supported",
+        .Full => "tracker is full",
+    }
+}
+
+pub fn Tracker.new(move settings: Settings, limits: Limits, key: std.crypto.SipKey, now_s: u64) -> Tracker {
+    Tracker { store: Store.new(limits, key), settings, metrics: Metrics {}, now_s, started_s: now_s, key, scratch: std.bytes.Bytes.new() }
+}
+
+/// The interval for one answer: up to 1/16 more or less than the setting. Clients that arrived
+/// together, say after a restart, would otherwise come back together every time.
+pub fn Tracker.next_interval(mut t: Tracker) -> u64 {
+    let base: u64 = t.settings.interval_s
+    let r: u64 = t.store.next_random()
+    base - base / 16 + r % (base / 8 + 1)
+}
+
+/// One announce, whichever protocol it came by.
+@derive(Copy)
+pub struct Announce { hash: Hash20, port: u16, seeder: bool, event: Event, want: u64 }
+
+/// Applies `a` and appends the peers for it to `out`.
+pub fn Tracker.apply(mut t: Tracker, a: Announce, ip: u32, mut out: std.bytes.Bytes) -> Counts fails { Refusal } {
+    if a.port == 0 { fail Refusal.BadPort }
+    let want: u64 = std.num.min<u64>(a.want, t.settings.max_numwant)
+    let before: u64 = out.len()
+    let counts = t.store.announce(a.hash, peer_address(ip, a.port), a.seeder, a.event, t.now_s, want, mut out) catch {
+        Full {} => fail Refusal.Full,
+    }
+    match a.event {
+        .Update => t.metrics.announce_update += 1,
+        .Started => t.metrics.announce_started += 1,
+        .Completed => t.metrics.announce_completed += 1,
+        .Stopped => t.metrics.announce_stopped += 1,
+    }
+    t.metrics.peers_returned += (out.len() - before) / 6
+    counts
+}
+
+pub fn Tracker.count_refusal(mut t: Tracker, r: Refusal) {
+    if r is .Full { t.metrics.rejected_full += 1 } else { t.metrics.rejected_invalid += 1 }
+}
+
+/// Reads the query in one pass. Unknown names are skipped; without a usable `left` the peer
+/// counts as a leecher.
+priv fn parse_announce(query: [u8], default_want: u64) -> Announce fails { Refusal } {
+    let hash: Option<Hash20> = .None
+    let a = Announce { hash: Hash20 { raw: [0u8; 20] }, port: 0, seeder: false, event: .Update, want: default_want }
+    let at: u64 = 0
+    while at < query.len {
+        let end: u64 = std.bytes.find_byte(query, at, query.len, '&')
+        let eq: u64 = std.bytes.find_byte(query, at, end, '=')
+        if eq < end {
+            let name: [u8] = query[at..eq]
+            let value: [u8] = query[eq + 1..end]
+            match name.len {
+                9 => if std.bytes.eq(name, b"info_hash") { hash = decode_hash(value) },
+                4 => if std.bytes.eq(name, b"port") {
+                    let n: u64 = parse_decimal(value) ?? 0
+                    if n > 65_535 { fail Refusal.BadPort }
+                    a.port = n.to_u16()
+                } else if std.bytes.eq(name, b"left") {
+                    a.seeder = (parse_decimal(value) ?? 1) == 0
+                },
+                5 => if std.bytes.eq(name, b"event") && value.len > 0 {
+                    if std.bytes.eq(value, b"started") { a.event = .Started }
+                    else if std.bytes.eq(value, b"completed") { a.event = .Completed }
+                    else if std.bytes.eq(value, b"stopped") { a.event = .Stopped }
+                    // Some clients say "paused" (BEP 21): a partial seed, still present.
+                    else if !std.bytes.eq(value, b"paused") { fail Refusal.BadEvent }
+                },
+                // Clients send -1 for "your default", which does not parse.
+                7 => if std.bytes.eq(name, b"numwant") { a.want = parse_decimal(value) ?? default_want },
+                _ => {},
+            }
+        }
+        at = end + 1
+    }
+    let .Some(h) = hash else { fail Refusal.BadHash }
+    a.hash = h
+    a
+}
+
+priv const HEAD_OK: str = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n"
+
+/// Appends the rest of a response head. The length is filled in by [[finish_body]].
+priv fn begin_body(mut out: std.bytes.Bytes, keep_alive: bool) -> u64 {
+    if !keep_alive { out.push_str("Connection: close\r\n") }
+    // Leading blanks are legal in a header value, so the length can be written afterwards.
+    out.push_str("Content-Length:      0\r\n\r\n")
+    out.len()
+}
+
+priv fn finish_body(mut out: std.bytes.Bytes, body: u64) {
+    let n: u64 = out.len() - body
+    let digit: u64 = body - 5
+    let bytes: [u8] = out.slice_mut(0, body)
+    while n > 0 {
+        bytes[digit] = '0' + (n % 10).to_u8()
+        digit -= 1
+        n = n / 10
+    }
+}
+
+/// Appends a response without a body, after which the connection closes. A malformed GET is not
+/// among these: see [[Tracker.refuse_malformed]].
+pub fn write_refusal(mut out: std.bytes.Bytes, status: u16) {
+    out.push_str("HTTP/1.1 ")
+    out.push_u64(status.to_u64())
+    out.push_str(match status {
+        405 => " Method Not Allowed\r\nAllow: GET",
+        431 => " Request Header Fields Too Large",
+        _ => " Bad Request",
+    })
+    out.push_str("\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+}
+
+priv fn push_int(mut out: std.bytes.Bytes, key: str, n: u64) {
+    out.push_str(key)
+    out.push_u64(n)
+}
+
+/// Appends the whole HTTP response for `req` to `out`. Torrents carry addresses such as
+/// `/announce.php`, so the first letter of the path decides.
+pub fn Tracker.respond(mut t: Tracker, buf: [u8], req: Request, socket_ip: u32, mut out: std.bytes.Bytes) {
+    t.metrics.http_requests += 1
+    let path: [u8] = slice_of(buf, req.path)
+    let query: [u8] = slice_of(buf, req.query)
+    if std.bytes.starts_with(path, b"/a") {
+        out.push_str(HEAD_OK)
+        let body: u64 = begin_body(mut out, req.keep_alive)
+        let ip = client_ip(socket_ip, slice_of(buf, req.forwarded), t.settings.trusted_proxies)
+        t.announce_http(query, ip, mut out) catch { r => t.refuse_http(r, body, mut out) }
+        finish_body(mut out, body)
+    } else if std.bytes.starts_with(path, b"/s") {
+        out.push_str(HEAD_OK)
+        let body: u64 = begin_body(mut out, req.keep_alive)
+        t.scrape_http(query, mut out) catch { r => t.refuse_http(r, body, mut out) }
+        finish_body(mut out, body)
+    } else if std.bytes.eq(path, b"/metrics") {
+        out.push_str("HTTP/1.1 200 OK\r\nContent-Type: ")
+        out.push_str(METRICS_TYPE)
+        out.push_str("\r\n")
+        let body: u64 = begin_body(mut out, req.keep_alive)
+        out.push_str(render_metrics(t.metrics, t.store, t.now_s - t.started_s))
+        finish_body(mut out, body)
+    } else if std.bytes.eq(path, b"/health") {
+        out.push_str(HEAD_OK)
+        let body: u64 = begin_body(mut out, req.keep_alive)
+        out.push_str("ok\n")
+        finish_body(mut out, body)
+    } else {
+        out.push_str("HTTP/1.1 404 Not Found\r\n")
+        let _ = begin_body(mut out, req.keep_alive)
+    }
+}
+
+/// Replaces whatever is behind `body` with a bencoded failure.
+///
+/// It goes out with status 200 and an interval: clients show the reason only with a 200, and
+/// some answer an HTTP error by asking again at once, forever.
+priv fn Tracker.refuse_http(mut t: Tracker, r: Refusal, body: u64, mut out: std.bytes.Bytes) {
+    t.count_refusal(r)
+    out.resize(body, 0u8)
+    push_failure(mut out, r.text(), t.next_interval())
+}
+
+priv fn push_failure(mut out: std.bytes.Bytes, why: str, interval_s: u64) {
+    out.push_str("d14:failure reason")
+    out.push_u64(why.len())
+    out.push_str(":")
+    out.push_str(why)
+    push_int(mut out, "8:intervali", interval_s)
+    out.push_str("ee")
+}
+
+/// Appends the answer to a GET that is not valid HTTP, after which the connection closes.
+pub fn Tracker.refuse_malformed(mut t: Tracker, mut out: std.bytes.Bytes) {
+    t.metrics.http_requests += 1
+    t.metrics.rejected_invalid += 1
+    out.push_str(HEAD_OK)
+    let body: u64 = begin_body(mut out, false)
+    push_failure(mut out, "malformed request", t.next_interval())
+    finish_body(mut out, body)
+}
+
+/// A bencoded dictionary, keys in sorted order.
+priv fn Tracker.announce_http(mut t: Tracker, query: [u8], ip: Option<u32>, mut out: std.bytes.Bytes) fails { Refusal } {
+    let a = parse_announce(query, t.settings.default_numwant)?
+    let .Some(addr) = ip else { fail Refusal.NotIpv4 }
+    let peers: std.bytes.Bytes = std.mem.take(mut t.scratch)
+    peers.clear()
+    // On a refusal the scratch buffer is simply gone and grows again next time.
+    let counts = t.apply(a, addr, mut peers)?
+    push_int(mut out, "d8:completei", counts.seeders)
+    push_int(mut out, "e10:incompletei", counts.leechers)
+    push_int(mut out, "e8:intervali", t.next_interval())
+    push_int(mut out, "e12:min intervali", t.settings.min_interval_s)
+    push_int(mut out, "e5:peers", peers.len())
+    out.push_str(":")
+    out.push_bytes(peers)
+    out.push_str("e")
+    t.scratch = move peers
+}
+
+/// Unknown torrents are left out; a scrape of everything is refused.
+priv fn Tracker.scrape_http(mut t: Tracker, query: [u8], mut out: std.bytes.Bytes) fails { Refusal } {
+    let hashes: Vec<Hash20> = []
+    let at: u64 = 0
+    while at < query.len {
+        let end: u64 = std.bytes.find_byte(query, at, query.len, '&')
+        if std.bytes.starts_with(query[at..end], b"info_hash=") {
+            let .Some(h) = decode_hash(query[at + 10..end]) else { fail Refusal.BadHash }
+            hashes.push(h)
+        }
+        at = end + 1
+    }
+    if hashes.len() == 0 { fail Refusal.BadHash }
+    hashes.sort_by({ (x: Hash20, y: Hash20) -> Ordering => std.bytes.cmp(x.raw, y.raw) })
+    out.push_str("d5:filesd")
+    for i in 0..hashes.len() {
+        if i > 0 && hashes[i] == hashes[i - 1] { continue }
+        if t.store.counts(hashes[i]) is .Some(c) {
+            out.push_str("20:")
+            out.push_bytes(hashes[i].raw)
+            push_int(mut out, "d8:completei", c.seeders)
+            push_int(mut out, "e10:downloadedi", c.downloaded)
+            push_int(mut out, "e10:incompletei", c.leechers)
+            out.push_str("ee")
+        }
+    }
+    out.push_str("ee")
+    t.metrics.scrapes += 1
+}
+
+/// Drops peers that stopped announcing.
+pub fn Tracker.expire(mut t: Tracker) {
+    let now: u64 = t.now_s
+    t.metrics.peers_expired += t.store.expire(now)
+}

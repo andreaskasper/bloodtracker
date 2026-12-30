@@ -1,0 +1,113 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>bloodtracker &mdash; a fast, small BitTorrent tracker</title>
+<meta name="description" content="A BitTorrent tracker written in Blood: HTTP and UDP on one port, Prometheus metrics, two million peers in 31 MB of RAM.">
+<link rel="icon" href="logo.svg">
+<link rel="stylesheet" href="style.css">
+<meta property="og:type" content="website">
+<meta property="og:title" content="bloodtracker &mdash; a fast, small BitTorrent tracker">
+<meta property="og:description" content="A BitTorrent tracker written in Blood: HTTP and UDP on one port, Prometheus metrics, two million peers in 31 MB of RAM.">
+<meta property="og:url" content="https://andreaskasper.github.io/bloodtracker/">
+</head>
+<body>
+
+<header class="site-header">
+  <div class="wrap">
+    <a class="brand" href="index.html"><img src="logo.svg" alt=""> bloodtracker</a>
+    <div class="header-actions">
+      <button class="icon-btn nav-toggle" type="button" aria-expanded="false" aria-label="Menu">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 6h18M3 12h18M3 18h18"/></svg>
+      </button>
+      <button class="icon-btn theme-toggle" type="button" aria-label="Switch theme">
+        <svg class="sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>
+        <svg class="moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>
+      </button>
+    </div>
+    <nav class="nav">
+      <a href="index.html" aria-current="page">Overview</a>
+      <a href="docs.html">Docs</a>
+      <a href="deploy.html">Deployment</a>
+      <a href="security.html">Security</a>
+      <a href="roadmap.html">Roadmap</a>
+      <a href="https://github.com/andreaskasper/bloodtracker">GitHub&nbsp;&rarr;</a>
+    </nav>
+  </div>
+</header>
+
+<main>
+<section class="hero">
+  <div class="vessels" aria-hidden="true"><svg viewBox="0 0 1200 600" preserveAspectRatio="xMidYMid slice" focusable="false"><path id="v1" class="v-wall" d="M-40 150 C200 60 380 260 620 170 S1010 60 1260 190" stroke-width="46"/><path id="v2" class="v-wall" d="M-40 330 C220 420 420 250 640 340 S1000 440 1260 310" stroke-width="34"/><path id="v3" class="v-wall" d="M-40 500 C240 440 460 560 700 480 S1040 430 1260 520" stroke-width="24"/><ellipse class="v-cell v-cell-b" rx="9.5" ry="7.6" cy="-6.4"><animateMotion dur="19s" begin="-19.2s" repeatCount="indefinite" rotate="auto"><mpath href="#v1"/></animateMotion></ellipse><ellipse class="v-cell" rx="7.9" ry="6.3" cy="0.7"><animateMotion dur="19s" begin="-21.0s" repeatCount="indefinite" rotate="auto"><mpath href="#v1"/></animateMotion></ellipse><ellipse class="v-cell" rx="7.8" ry="6.3" cy="0.1"><animateMotion dur="19s" begin="-22.7s" repeatCount="indefinite" rotate="auto"><mpath href="#v1"/></animateMotion></ellipse><ellipse class="v-cell v-cell-b" rx="10.2" ry="8.2" cy="-7.9"><animateMotion dur="19s" begin="-24.9s" repeatCount="indefinite" rotate="auto"><mpath href="#v1"/></animateMotion></ellipse><ellipse class="v-cell" rx="10.2" ry="8.1" cy="6.0"><animateMotion dur="19s" begin="-27.0s" repeatCount="indefinite" rotate="auto"><mpath href="#v1"/></animateMotion></ellipse><ellipse class="v-cell" rx="8.9" ry="7.1" cy="2.3"><animateMotion dur="19s" begin="-30.0s" repeatCount="indefinite" rotate="auto"><mpath href="#v1"/></animateMotion></ellipse><ellipse class="v-cell v-cell-b" rx="11.1" ry="8.9" cy="-1.9"><animateMotion dur="19s" begin="-32.2s" repeatCount="indefinite" rotate="auto"><mpath href="#v1"/></animateMotion></ellipse><ellipse class="v-cell" rx="7.8" ry="6.2" cy="6.6"><animateMotion dur="19s" begin="-33.6s" repeatCount="indefinite" rotate="auto"><mpath href="#v1"/></animateMotion></ellipse><ellipse class="v-cell" rx="8.4" ry="6.7" cy="-7.0"><animateMotion dur="19s" begin="-35.7s" repeatCount="indefinite" rotate="auto"><mpath href="#v1"/></animateMotion></ellipse><ellipse class="v-cell v-cell-b" rx="9.3" ry="7.5" cy="-4.3"><animateMotion dur="25s" begin="-25.1s" repeatCount="indefinite" rotate="auto"><mpath href="#v2"/></animateMotion></ellipse><ellipse class="v-cell" rx="8.5" ry="6.8" cy="-1.7"><animateMotion dur="25s" begin="-28.7s" repeatCount="indefinite" rotate="auto"><mpath href="#v2"/></animateMotion></ellipse><ellipse class="v-cell" rx="5.8" ry="4.7" cy="-6.0"><animateMotion dur="25s" begin="-31.6s" repeatCount="indefinite" rotate="auto"><mpath href="#v2"/></animateMotion></ellipse><ellipse class="v-cell v-cell-b" rx="8.7" ry="7.0" cy="-1.0"><animateMotion dur="25s" begin="-35.4s" repeatCount="indefinite" rotate="auto"><mpath href="#v2"/></animateMotion></ellipse><ellipse class="v-cell" rx="8.3" ry="6.6" cy="-0.6"><animateMotion dur="25s" begin="-38.9s" repeatCount="indefinite" rotate="auto"><mpath href="#v2"/></animateMotion></ellipse><ellipse class="v-cell" rx="9.2" ry="7.4" cy="2.7"><animateMotion dur="25s" begin="-42.4s" repeatCount="indefinite" rotate="auto"><mpath href="#v2"/></animateMotion></ellipse><ellipse class="v-cell v-cell-b" rx="8.2" ry="6.6" cy="0.3"><animateMotion dur="25s" begin="-47.1s" repeatCount="indefinite" rotate="auto"><mpath href="#v2"/></animateMotion></ellipse><ellipse class="v-cell v-cell-b" rx="6.3" ry="5.0" cy="-2.0"><animateMotion dur="31s" begin="-32.2s" repeatCount="indefinite" rotate="auto"><mpath href="#v3"/></animateMotion></ellipse><ellipse class="v-cell" rx="4.3" ry="3.4" cy="-0.8"><animateMotion dur="31s" begin="-36.8s" repeatCount="indefinite" rotate="auto"><mpath href="#v3"/></animateMotion></ellipse><ellipse class="v-cell" rx="4.4" ry="3.5" cy="-0.1"><animateMotion dur="31s" begin="-40.1s" repeatCount="indefinite" rotate="auto"><mpath href="#v3"/></animateMotion></ellipse><ellipse class="v-cell v-cell-b" rx="6.1" ry="4.9" cy="2.5"><animateMotion dur="31s" begin="-46.7s" repeatCount="indefinite" rotate="auto"><mpath href="#v3"/></animateMotion></ellipse><ellipse class="v-cell" rx="6.8" ry="5.4" cy="-1.8"><animateMotion dur="31s" begin="-52.2s" repeatCount="indefinite" rotate="auto"><mpath href="#v3"/></animateMotion></ellipse><ellipse class="v-cell" rx="5.9" ry="4.7" cy="0.8"><animateMotion dur="31s" begin="-56.7s" repeatCount="indefinite" rotate="auto"><mpath href="#v3"/></animateMotion></ellipse></svg></div>
+  <div class="wrap">
+    <img class="hero-logo" src="logo.svg" alt="bloodtracker logo">
+    <div class="pill"><span class="dot"></span> HTTP + UDP &middot; Prometheus &middot; written in Blood &middot; MIT</div>
+    <h1>A tracker with<br><span class="grad">a very fast pulse.</span></h1>
+    <p class="lede">bloodtracker introduces BitTorrent peers to each other and does nothing else. HTTP and UDP share one port, everything lives in RAM, and two million peers fit into 31 MB.</p>
+    <div class="cta-row"><a class="btn btn-primary" href="docs.html#quick-start">Get started</a><a class="btn btn-ghost" href="https://github.com/andreaskasper/bloodtracker">Source</a></div>
+  </div>
+</section><section>
+  <div class="wrap">
+    <p class="eyebrow">Measured</p>
+    <h2>One core, no tricks in the numbers</h2>
+    <p class="lede" style="margin-bottom:34px">A 2.1 GHz Xeon VM with two cores: the tracker on one, the load generator on the other. 20,000 torrents, 50 peers wanted per announce. The last bar is limited by the load generator, not by the tracker.</p>
+<div class="bars"><div class="bar"><div class="bar-head"><span>UDP announce</span><b>270,000 &ndash; 340,000 / s</b></div><div class="bar-track"><i style="width:100%"></i></div></div><div class="bar"><div class="bar-head"><span>HTTP, connection kept open</span><b>120,000 &ndash; 170,000 / s</b></div><div class="bar-track"><i style="width:48%"></i></div></div><div class="bar"><div class="bar-head"><span>HTTP, new connection each time</span><b>44,000 &ndash; 52,000 / s</b></div><div class="bar-track"><i style="width:16%"></i></div></div></div><p style="margin-top:26px">A shared VM moves these numbers by 20&nbsp;% from run to run. The load generators are in <a href="https://github.com/andreaskasper/bloodtracker/tree/main/test/bench">test/bench</a>, so you can repeat them.</p>
+  </div>
+</section><section style="background:var(--bg-elev);border-block:1px solid var(--border)">
+  <div class="wrap">
+    <p class="eyebrow">How it works</p>
+    <h2>26 bytes in, 6 bytes per peer out</h2>
+    <p class="lede" style="margin-bottom:34px">A client says which torrent it has and on which port it listens, and wants to hear who else said so. A fast tracker is mostly a matter of leaving out everything beyond that.</p>
+<div class="diagram"><svg viewBox="0 0 900 250" role="img" aria-label="BitTorrent clients send announces over UDP or HTTP to bloodtracker on port 6969, which keeps peers in memory. Prometheus reads the metrics.">
+<defs><marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path class="d-arrow" d="M0 0 L10 5 L0 10 z"/></marker><marker id="arrA" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path class="d-arrow-accent" d="M0 0 L10 5 L0 10 z"/></marker></defs>
+<rect class="d-box" x="14" y="40" width="190" height="90" rx="12"/><text class="d-text" x="109" y="80" text-anchor="middle">BitTorrent clients</text><text class="d-sub" x="109" y="102" text-anchor="middle">every 30 minutes</text>
+<rect class="d-box-accent" x="352" y="28" width="200" height="114" rx="12"/><text class="d-text" x="452" y="68" text-anchor="middle">bloodtracker :6969</text><text class="d-sub" x="452" y="92" text-anchor="middle">parse &middot; look up &middot; copy</text><text class="d-sub" x="452" y="110" text-anchor="middle">one thread</text>
+<rect class="d-box" x="696" y="40" width="190" height="90" rx="12"/><text class="d-text" x="791" y="80" text-anchor="middle">RAM</text><text class="d-sub" x="791" y="102" text-anchor="middle">8 bytes per peer</text>
+<rect class="d-box" x="372" y="196" width="160" height="44" rx="10"/><text class="d-text" x="452" y="224" text-anchor="middle">Prometheus</text>
+<path class="d-line-accent" d="M206 70 H348" marker-end="url(#arrA)"/><text class="d-label" x="277" y="60" text-anchor="middle">announce</text>
+<path class="d-line" d="M350 104 H208" marker-end="url(#arr)"/><text class="d-label" x="277" y="124" text-anchor="middle">peers</text>
+<path class="d-line" d="M554 85 H692" marker-end="url(#arr)"/>
+<path class="d-line" d="M452 194 V146" marker-end="url(#arr)"/><text class="d-label" x="464" y="174">/metrics</text>
+</svg></div>
+  </div>
+</section><section>
+  <div class="wrap">
+    <p class="eyebrow">Why it is fast</p>
+    <h2>Six decisions</h2>
+    <p class="lede" style="margin-bottom:34px">The first four save time on every request. The last two keep the load even and the swarm connected.</p>
+<div class="grid grid-3"><div class="card"><div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M4 12h16M4 18h10"/></svg></div><h3>A peer is one number</h3><p>Address, port and time of the last announce share 64 bits, in sorted lists per torrent. Finding one is a binary search over neighbouring memory.</p></div><div class="card"><div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2 4 14h7l-1 8 9-12h-7z"/></svg></div><h3>UDP on the same port</h3><p>Two system calls per request, one packet each way, and no connection for the kernel to remember.</p></div><div class="card"><div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 4 3 12l5 8M16 4l5 8-5 8"/></svg></div><h3>HTTP read in place</h3><p>A tracker needs a fraction of HTTP. The parser knows only that fraction, and allocates nothing.</p></div><div class="card"><div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M13 6l6 6-6 6"/></svg></div><h3>Four calls per connection</h3><p>Accept, receive, send, close. The answer is out before the poller hears of the connection.</p></div><div class="card"><div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 3"/></svg></div><h3>No waves</h3><p>Intervals vary a little from answer to answer. Clients that arrived together do not come back together.</p></div><div class="card"><div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v18M5 8l7-5 7 5M5 16l7 5 7-5"/></svg></div><h3>Fair selection</h3><p>Peers are picked evenly around a ring from a random start, so everybody in a large swarm gets found.</p></div></div>
+  </div>
+</section><section style="background:var(--bg-elev);border-block:1px solid var(--border)">
+  <div class="wrap narrow">
+    <p class="eyebrow">Quick start</p>
+    <h2>Running in two steps</h2>
+    <p class="lede" style="margin-bottom:34px">The compose file builds the image: the binary, libc, and nothing else.</p>
+<div class="steps"><div class="step"><div><h3>Start it</h3><div class="code"><div class="code-head"><span class="dots"><i></i><i></i><i></i></span><span class="name">shell</span></div>
+<pre data-lang="shell">git clone https://github.com/andreaskasper/bloodtracker
+cd bloodtracker
+docker compose up -d --build
+curl http://localhost:6969/health</pre></div></div></div><div class="step"><div><h3>Put it into a torrent</h3><p>UDP first. Clients that cannot reach it try the next address.</p><div class="code"><div class="code-head"><span class="dots"><i></i><i></i><i></i></span><span class="name">tracker list</span></div>
+<pre data-lang="text">udp://tracker.example.com:6969/announce
+http://tracker.example.com:6969/announce</pre></div></div></div></div><div class="note warn"><strong>This is an experiment.</strong> Blood is pre-alpha, and its ownership checker has known gaps. The tracker also accepts every torrent that anybody announces. Read <a href="security.html">what that means</a> before you open the port to the world.</div>
+  </div>
+</section>
+</main>
+
+<footer class="site-footer">
+  <div class="wrap">
+    <div>&copy; <span data-year>2026</span> <a href="https://github.com/andreaskasper">Andreas Kasper</a> &middot; MIT licensed</div>
+    <nav class="foot-links">
+      <a href="docs.html">Docs</a>
+      <a href="deploy.html">Deployment</a>
+      <a href="security.html">Security</a>
+      <a href="roadmap.html">Roadmap</a>
+      <a href="https://github.com/andreaskasper/bloodtracker">GitHub</a>
+      <a href="https://github.com/andreaskasper/bloodtracker/issues">Issues</a>
+    </nav>
+  </div>
+</footer>
+
+<script src="site.js"></script>
+</body>
+</html>

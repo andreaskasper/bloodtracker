@@ -1,0 +1,73 @@
+namespace bloodtracker
+
+priv fn status_of(text: str) -> u16 {
+    match parse_request(text, 0) { .Refused { status } => status, .Partial => 1, .Done { .. } => 0 }
+}
+
+test "a request is taken apart in place" {
+    let text = "GET /announce?a=1&b HTTP/1.1\r\nHost: x\r\nX-FORWARDED-FOR: 1.2.3.4\r\n\r\nGET"
+    let .Done { req } = parse_request(text, 0) else { assert false; return }
+    assert std.bytes.eq(slice_of(text, req.path), b"/announce")
+    assert std.bytes.eq(slice_of(text, req.query), b"a=1&b")
+    assert std.bytes.eq(slice_of(text, req.forwarded), b"1.2.3.4")
+    assert req.keep_alive
+    assert req.end == text.len() - 3
+    assert parse_request(text, req.end) is .Partial
+}
+
+test "keep-alive follows version and header" {
+    for (head, want) in [("1.1\r\n", true), ("1.0\r\n", false), ("1.1\r\nConnection: Close\r\n", false), ("1.0\r\nconnection:keep-alive\r\n", true)] {
+        let text = "GET / HTTP/$head\r\n"
+        let .Done { req } = parse_request(text, 0) else { assert false; return }
+        assert req.keep_alive == want
+    }
+}
+
+test "what a tracker does not need is refused" {
+    assert status_of("POST / HTTP/1.1\r\n\r\n") == 405
+    assert status_of("GET / HTTP/2.0\r\n\r\n") == 400
+    assert status_of("GET /a b HTTP/1.1\r\n\r\n") == 400
+    assert status_of("GET x HTTP/1.1\r\n\r\n") == 400
+    assert status_of("\r\n\r\n") == 405
+    assert status_of("GET / HTTP/1.1\r\nContent-Length: 5\r\n\r\n") == 400
+    assert status_of("GET / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n") == 400
+    assert status_of("GET / HTTP/1.1\r\nContent-Length: 0\r\n\r\n") == 0
+    assert status_of("GET /${"a".repeat(9000)}") == 431
+}
+
+test "hashes decode from any mix of raw and escaped bytes" {
+    let .Some(h) = decode_hash(b"%00%fF+aaaaaaaaaaaaaaaa%7e") else { assert false; return }
+    assert h.raw[0] == 0 && h.raw[1] == 255 && h.raw[2] == '+' && h.raw[19] == '~'
+    for bad in ["", "%", "%0", "%zz", "aaaaaaaaaaaaaaaaaaa", "aaaaaaaaaaaaaaaaaaaaa", "aaaaaaaaaaaaaaaaaaa%4"] {
+        assert decode_hash(bad) is .None
+    }
+}
+
+/// Pieces that steer random input to the interesting places.
+priv const PIECES: [str; 16] = [
+    "GET ", "/announce", "?", "info_hash=", "%", "%41", "&", "=", " HTTP/1.1", "\r\n", "\r\n\r\n", "Connection: ", "port=",
+    "Content-Length:", "X-Forwarded-For:", "a",
+]
+
+test "no input traps, and a finished request ends inside the buffer" (seed: u64, mut t: std.Tape) {
+    let tracker = Tracker.new(Settings { trusted_proxies: [Network { base: 0, mask: 0 }] }, .{}, std.crypto.SipKey.from_bytes([7u8; 16]), 0)
+    let finished: u64 = 0
+    for _ in 0..200 {
+        let buf = std.bytes.Bytes.new()
+        if t.pick(2) == 0 { buf.push_str("GET /announce?info_hash=aaaaaaaaaaaaaaaaaaaa&") }
+        for _ in 0..t.pick(14) {
+            if t.pick(5) == 0 { buf.push_byte(t.pick(256).to_u8()) } else { buf.push_str(PIECES[t.pick(16)]) }
+        }
+        if t.pick(2) == 0 { buf.push_str(" HTTP/1.1\r\n\r\n") }
+        if parse_request(buf, 0) is .Done { req } {
+            finished += 1
+            assert req.end <= buf.len()
+            let out = std.bytes.Bytes.new()
+            tracker.respond(buf, req, 1, mut out)
+            assert std.bytes.starts_with(out, b"HTTP/1.1 ")
+        }
+        let out = std.bytes.Bytes.new()
+        let _ = tracker.datagram(buf, 1, mut out)
+    }
+    assert finished > 0
+}

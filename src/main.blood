@@ -24,33 +24,39 @@ priv fn env_networks(name: str) -> Vec<Network> needs { std.sys.Env } fails { Ba
     nets
 }
 
-priv fn run() needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, std.sys.Stdio, std.os.Libc }
+priv fn run() needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, std.sys.Stdio, std.os.Libc, TrackerSys }
     fails { BadConfig, std.sys.IoError, std.os.Errno } {
-    let year: u64 = 31_536_000
-    let interval_s = env_number("BT_INTERVAL", 1_800, 10, year)?
+    // A peer's timestamp wraps after six days.
+    let day: u64 = 86_400
+    let interval_s = env_number("BT_INTERVAL", 1_800, 10, day)?
     let settings = Settings {
         interval_s,
-        min_interval_s: env_number("BT_MIN_INTERVAL", interval_s / 2, 1, interval_s)?,
+        min_interval_s: env_number("BT_MIN_INTERVAL", interval_s / 2, 1, interval_s - interval_s / 16)?,
         trusted_proxies: env_networks("BT_TRUSTED_PROXIES")?,
     }
     let limits = Limits {
-        max_torrents: env_number("BT_MAX_TORRENTS", 100_000, 1, 1_000_000_000)?,
-        max_peers_per_torrent: env_number("BT_MAX_PEERS_PER_TORRENT", 5_000, 1, 1_000_000_000)?,
+        max_torrents: env_number("BT_MAX_TORRENTS", 1_000_000, 1, 4_000_000_000)?,
+        max_peers_per_torrent: env_number("BT_MAX_PEERS_PER_TORRENT", 20_000, 1, 1_000_000_000)?,
         // Shorter than the interval would drop peers that behave.
-        peer_ttl_s: env_number("BT_PEER_TTL", interval_s + interval_s / 2, interval_s + 1, year * 2)?,
+        peer_ttl_s: env_number("BT_PEER_TTL", interval_s + interval_s / 2, interval_s + interval_s / 16 + 1, day * 5)?,
     }
     let max_conns = env_number("BT_MAX_CONNECTIONS", 900, 1, 1_000_000)?
     let port = env_number("BT_PORT", 6_969, 1, 65_535)?
     let tracker = Tracker.new(move settings, limits, std.crypto.SipKey.random()?, std.sys.Clock.now() / 1_000_000_000)
-    let listener = http.listen_on(http.ANY_ADDR, port.to_u16())?
-    defer { std.sys.Net.close(move listener) ?? () }
-    std.sys.Stdio.eprintln("bloodtracker: listening on 0.0.0.0:$port")
-    serve(listener, mut tracker, max_conns)?
+    let any = std.sys.SocketAddr.unspecified(port.to_u16())
+    let tcp = std.sys.Net.listen(any, std.sys.ListenOptions { backlog: 4096 })?
+    defer { std.sys.Net.close(move tcp) ?? () }
+    let udp = std.sys.Net.socket(.V4, .Datagram)?
+    defer { std.sys.Net.close(move udp) ?? () }
+    let with_udp: bool = env_number("BT_UDP", 1, 0, 1)? == 1
+    if with_udp { std.sys.Net.bind(udp, any)? }
+    std.sys.Stdio.eprintln("bloodtracker: listening on 0.0.0.0:$port (${if with_udp { "http, udp" } else { "http" }})")
+    serve(tcp, udp, with_udp, mut tracker, max_conns)?
     std.sys.Stdio.eprintln("bloodtracker: stopped")
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.os.Libc } {
+    provide { std.sys.Host, std.os.Libc, TrackerSys } {
         try { run()?; 0 } catch {
             BadConfig { name, value } => { std.sys.Stdio.eprintln("bloodtracker: invalid $name: $value"); 2 },
             std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("bloodtracker: $path: $kind"); 1 },

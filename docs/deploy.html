@@ -1,0 +1,126 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Deployment &middot; bloodtracker</title>
+<meta name="description" content="Run bloodtracker with Docker or systemd, behind a proxy, and with kernel settings for heavy traffic.">
+<link rel="icon" href="logo.svg">
+<link rel="stylesheet" href="style.css">
+<meta property="og:type" content="website">
+<meta property="og:title" content="Deployment &middot; bloodtracker">
+<meta property="og:description" content="Run bloodtracker with Docker or systemd, behind a proxy, and with kernel settings for heavy traffic.">
+<meta property="og:url" content="https://andreaskasper.github.io/bloodtracker/deploy.html">
+</head>
+<body>
+
+<header class="site-header">
+  <div class="wrap">
+    <a class="brand" href="index.html"><img src="logo.svg" alt=""> bloodtracker</a>
+    <div class="header-actions">
+      <button class="icon-btn nav-toggle" type="button" aria-expanded="false" aria-label="Menu">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 6h18M3 12h18M3 18h18"/></svg>
+      </button>
+      <button class="icon-btn theme-toggle" type="button" aria-label="Switch theme">
+        <svg class="sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>
+        <svg class="moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>
+      </button>
+    </div>
+    <nav class="nav">
+      <a href="index.html">Overview</a>
+      <a href="docs.html">Docs</a>
+      <a href="deploy.html" aria-current="page">Deployment</a>
+      <a href="security.html">Security</a>
+      <a href="roadmap.html">Roadmap</a>
+      <a href="https://github.com/andreaskasper/bloodtracker">GitHub&nbsp;&rarr;</a>
+    </nav>
+  </div>
+</header>
+
+<main class="wrap doc-layout">
+<aside class="toc">
+    <strong>On this page</strong>
+    <a href="#compose">Docker Compose</a>
+    <a href="#systemd">systemd</a>
+    <a href="#proxy">Behind a reverse proxy</a>
+    <a href="#kernel">Kernel settings</a>
+    <a href="#firewall">Firewall</a>
+    <a href="#updates">Updates and restarts</a>
+  </aside>
+
+  <div class="doc-body">
+<section id="compose">
+<h1 style="font-size:clamp(1.9rem,4vw,2.6rem)">Deployment</h1>
+<p class="lede">A tracker lives from its clients&rsquo; addresses. Most of this page is about not losing them on the way.</p>
+<h2>Docker Compose</h2>
+<p>The compose file in the repository uses host networking. That saves the detour through Docker&rsquo;s NAT, and every peer arrives with its own address.</p><div class="code"><div class="code-head"><span class="dots"><i></i><i></i><i></i></span><span class="name">docker-compose.yml</span></div>
+<pre data-lang="yaml">services:
+  bloodtracker:
+    build: .
+    image: bloodtracker
+    # A tracker lives from its clients' addresses. Host networking keeps them intact and saves the
+    # detour through Docker's NAT.
+    network_mode: host
+    environment:
+      BT_PORT: 6969
+      # BT_TRUSTED_PROXIES: 127.0.0.1
+    ulimits:
+      nofile: 65536
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped</pre></div>
+</section>
+<section id="systemd">
+<h2>systemd</h2>
+<div class="code"><div class="code-head"><span class="dots"><i></i><i></i><i></i></span><span class="name">shell</span></div>
+<pre data-lang="shell">sudo cp build/bloodtracker /usr/local/bin/
+sudo cp deploy/bloodtracker.service /etc/systemd/system/
+sudo systemctl enable --now bloodtracker</pre></div><p>The <a href="https://github.com/andreaskasper/bloodtracker/blob/main/deploy/bloodtracker.service">unit file</a> runs the tracker as a throwaway user without access to anything but the network.</p>
+</section>
+<section id="proxy">
+<h2>Behind a reverse proxy</h2>
+<p>For HTTPS, put Traefik, Caddy or nginx in front and tell the tracker whom to believe:</p><div class="code"><div class="code-head"><span class="dots"><i></i><i></i><i></i></span><span class="name">environment</span></div>
+<pre data-lang="text">BT_TRUSTED_PROXIES=172.18.0.0/16</pre></div><p>Without it, every peer appears to have the proxy&rsquo;s address, and nobody finds anybody. With several proxies, list them all: the header is read from the right, and the first address that is not trusted is the client.</p><p>UDP does not pass through a web proxy. Publish that port directly.</p><div class="note"><strong>HTTPS is the expensive option.</strong> A handshake costs far more than the announce it protects. For a busy public tracker, offer UDP first.</div>
+</section>
+<section id="kernel">
+<h2>Kernel settings</h2>
+<p>On a busy tracker the kernel gives in before the program does. These settings are in <code>deploy/99-bloodtracker.conf</code>:</p><div class="code"><div class="code-head"><span class="dots"><i></i><i></i><i></i></span><span class="name">/etc/sysctl.d/99-bloodtracker.conf</span></div>
+<pre data-lang="text"># /etc/sysctl.d/99-bloodtracker.conf - for a busy tracker, load with: sysctl --system
+# Room for bursts of UDP requests. bloodtracker asks for 4 MiB and gets at most this much.
+net.core.rmem_max = 4194304
+# Packets and connections that may wait while the tracker is busy.
+net.core.netdev_max_backlog = 16384
+net.core.somaxconn = 4096
+net.ipv4.tcp_max_syn_backlog = 16384
+# Closed HTTP connections linger for a minute in the kernel. This is how many may.
+net.ipv4.tcp_max_tw_buckets = 262144</pre></div><ul><li><strong>File descriptors:</strong> raise <code>ulimit -n</code> together with <code>BT_MAX_CONNECTIONS</code>.</li><li><strong>Connection tracking:</strong> a stateful firewall remembers every client. Exempt the tracker port, or its table fills up first.</li><li><strong>Closed connections:</strong> the side that closes keeps a small record for a minute. With HTTP that is the tracker, with UDP nobody.</li></ul>
+</section>
+<section id="firewall">
+<h2>Firewall</h2>
+<p>Open the port for TCP <em>and</em> UDP. Forgetting the second one goes unnoticed, because clients quietly fall back to HTTP.</p>
+</section>
+<section id="updates">
+<h2>Updates and restarts</h2>
+<p>A restart forgets all peers. Clients keep downloading from the peers they know and announce again within one interval, so a restart is barely noticeable to them. The varying interval spreads them out again afterwards.</p>
+</section>
+  </div>
+</main>
+
+<footer class="site-footer">
+  <div class="wrap">
+    <div>&copy; <span data-year>2026</span> <a href="https://github.com/andreaskasper">Andreas Kasper</a> &middot; MIT licensed</div>
+    <nav class="foot-links">
+      <a href="docs.html">Docs</a>
+      <a href="deploy.html">Deployment</a>
+      <a href="security.html">Security</a>
+      <a href="roadmap.html">Roadmap</a>
+      <a href="https://github.com/andreaskasper/bloodtracker">GitHub</a>
+      <a href="https://github.com/andreaskasper/bloodtracker/issues">Issues</a>
+    </nav>
+  </div>
+</footer>
+
+<script src="site.js"></script>
+</body>
+</html>

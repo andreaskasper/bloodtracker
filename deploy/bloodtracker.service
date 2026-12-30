@@ -1,0 +1,20 @@
+[Unit]
+Description=bloodtracker BitTorrent tracker
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/bloodtracker
+Environment=BT_PORT=6969 BT_MAX_CONNECTIONS=60000
+DynamicUser=yes
+LimitNOFILE=65536
+Restart=always
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_INET
+
+[Install]
+WantedBy=multi-user.target
