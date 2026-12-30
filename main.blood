@@ -1,0 +1,60 @@
+/// Reads the environment, opens the port and serves.
+namespace bloodtracker
+
+/// An environment variable that cannot be used.
+@derive(Eq, Show)
+pub struct BadConfig { name: str, value: str }
+
+priv fn env_number(name: str, fallback: u64, lo: u64, hi: u64) -> u64 needs { std.sys.Env } fails { BadConfig } {
+    let .Some(raw) = std.sys.Env.var(name) else { return fallback }
+    let n = parse_decimal(std.bytes.of_str(raw))
+    if n is .Some(v) && v >= lo && v <= hi { return v }
+    fail BadConfig { name: name.clone(), value: raw }
+}
+
+priv fn env_networks(name: str) -> Vec<Network> needs { std.sys.Env } fails { BadConfig } {
+    let nets: Vec<Network> = []
+    let .Some(raw) = std.sys.Env.var(name) else { return nets }
+    for part in raw.split(",") {
+        let p = part.trim()
+        if p.is_empty() { continue }
+        let .Some(net) = Network.parse(p) else { fail BadConfig { name: name.clone(), value: raw.clone() } }
+        nets.push(net)
+    }
+    nets
+}
+
+priv fn run() needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, std.sys.Stdio, std.os.Libc }
+    fails { BadConfig, std.sys.IoError, std.os.Errno } {
+    let year: u64 = 31_536_000
+    let interval_s = env_number("BT_INTERVAL", 1_800, 10, year)?
+    let settings = Settings {
+        interval_s,
+        min_interval_s: env_number("BT_MIN_INTERVAL", interval_s / 2, 1, interval_s)?,
+        trusted_proxies: env_networks("BT_TRUSTED_PROXIES")?,
+    }
+    let limits = Limits {
+        max_torrents: env_number("BT_MAX_TORRENTS", 100_000, 1, 1_000_000_000)?,
+        max_peers_per_torrent: env_number("BT_MAX_PEERS_PER_TORRENT", 5_000, 1, 1_000_000_000)?,
+        // Shorter than the interval would drop peers that behave.
+        peer_ttl_s: env_number("BT_PEER_TTL", interval_s + interval_s / 2, interval_s + 1, year * 2)?,
+    }
+    let max_conns = env_number("BT_MAX_CONNECTIONS", 900, 1, 1_000_000)?
+    let port = env_number("BT_PORT", 6_969, 1, 65_535)?
+    let tracker = Tracker.new(move settings, limits, std.crypto.SipKey.random()?, std.sys.Clock.now() / 1_000_000_000)
+    let listener = http.listen_on(http.ANY_ADDR, port.to_u16())?
+    defer { std.sys.Net.close(move listener) ?? () }
+    std.sys.Stdio.eprintln("bloodtracker: listening on 0.0.0.0:$port")
+    serve(listener, mut tracker, max_conns)?
+    std.sys.Stdio.eprintln("bloodtracker: stopped")
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc } {
+        try { run()?; 0 } catch {
+            BadConfig { name, value } => { std.sys.Stdio.eprintln("bloodtracker: invalid $name: $value"); 2 },
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("bloodtracker: $path: $kind"); 1 },
+            std.os.Errno { code } => { std.sys.Stdio.eprintln("bloodtracker: errno $code"); 1 },
+        }
+    }
+}

@@ -1,0 +1,101 @@
+namespace bloodtracker
+
+priv const HASH: str = "info_hash=%00%01%FFaaaaaaaaaaaaaaaaa"
+priv const PEER: str = "peer_id=-BT0001-123456789012"
+
+priv fn fresh() -> Tracker {
+    Tracker.new(Settings {}, Limits {}, std.crypto.SipKey.from_bytes([7u8; 16]), 100)
+}
+
+/// Runs one raw HTTP request through `pkg/http` and the tracker, as the server does.
+priv fn send(mut t: Tracker, ip: u32, target: str, headers: str) -> std.bytes.Bytes {
+    let cfg = http.Config {}
+    let c = http.Conn.open(cfg, 0)
+    c.rx.push_str("GET $target HTTP/1.1\r\nHost: t\r\n$headers\r\n")
+    t.socket_ip = ip
+    http.received_with(mut c, mut t, cfg, http.Now { ms: 0, date: http.date_header(std.time.Timestamp { ns: 0 }) })
+    c.tx.clone()
+}
+
+priv fn has(hay: std.bytes.Bytes, needle: [u8]) -> bool {
+    std.bytes.find(hay, 0, hay.len(), needle) < hay.len()
+}
+
+test "announce answers a sorted bencoded dictionary with compact peers" {
+    let t = fresh()
+    let first = send(mut t, 0x0102_0304, "/announce?$HASH&$PEER&port=6881&left=0&event=started", "")
+    assert has(first, b"\r\n\r\nd8:completei1e10:incompletei0e8:intervali1800e12:min intervali900e5:peers0:e")
+    let second = send(mut t, 0x0506_0708, "/announce?$HASH&$PEER&port=258&left=9&event=started", "")
+    assert has(second, b"d8:completei1e10:incompletei1e8:intervali1800e12:min intervali900e5:peers6:\x01\x02\x03\x04\x1a\xe1e")
+}
+
+test "bad announces get a failure reason" {
+    let t = fresh()
+    assert has(send(mut t, 1, "/announce", ""), b"14:failure reason17:missing info_hash")
+    assert has(send(mut t, 1, "/announce?info_hash=abc&$PEER&port=1", ""), b"info_hash must be 20 bytes")
+    assert has(send(mut t, 1, "/announce?$HASH&$PEER&port=0", ""), b"invalid port")
+    assert has(send(mut t, 1, "/announce?$HASH&$PEER&port=65536", ""), b"invalid port")
+    assert has(send(mut t, 1, "/announce?$HASH&$PEER&port=1&event=nope", ""), b"invalid event")
+    assert t.metrics.rejected_invalid == 5
+    assert t.store.torrents() == 0
+}
+
+test "numwant is honoured, and -1 means the default" {
+    let t = fresh()
+    for i in 1u32..=5 { let _ = send(mut t, i, "/announce?$HASH&$PEER&port=1&left=1", "") }
+    assert has(send(mut t, 1, "/announce?$HASH&$PEER&port=1&left=1&numwant=0", ""), b"5:peers0:")
+    assert has(send(mut t, 1, "/announce?$HASH&$PEER&port=1&left=1&numwant=2", ""), b"5:peers12:")
+    assert has(send(mut t, 1, "/announce?$HASH&$PEER&port=1&left=1&numwant=-1", ""), b"5:peers24:")
+}
+
+test "scrape sorts and deduplicates, and refuses to list everything" {
+    let t = fresh()
+    let b = "info_hash=bbbbbbbbbbbbbbbbbbbb"
+    let a = "info_hash=aaaaaaaaaaaaaaaaaaaa"
+    let _ = send(mut t, 1, "/announce?$b&$PEER&port=1&left=0&event=completed", "")
+    let _ = send(mut t, 1, "/announce?$a&$PEER&port=1&left=5", "")
+    let out = send(mut t, 1, "/scrape?$b&$a&$b&info_hash=cccccccccccccccccccc", "")
+    assert has(out, b"\r\n\r\nd5:filesd20:aaaaaaaaaaaaaaaaaaaad8:completei0e10:downloadedi0e10:incompletei1ee20:bbbbbbbbbbbbbbbbbbbbd8:completei1e10:downloadedi1e10:incompletei0eeee")
+    assert has(send(mut t, 1, "/scrape", ""), b"failure reason")
+}
+
+test "forwarded addresses count only from a trusted proxy" {
+    let .Some(net) = Network.parse("10.0.0.0/8") else { assert false; return }
+    let nets = [net]
+    let proxy: u32 = 0x0a00_0001
+    assert client_ip(5, .Some("1.2.3.4"), nets) == Option.Some(5u32)
+    assert client_ip(proxy, .Some("1.2.3.4"), nets) == Option.Some(0x0102_0304u32)
+    assert client_ip(proxy, .Some("9.9.9.9, 1.2.3.4, 10.0.0.2"), nets) == Option.Some(0x0102_0304u32)
+    assert client_ip(proxy, .Some("2001:db8::1"), nets) is .None
+    assert client_ip(proxy, .None, nets) == Option.Some(proxy)
+    assert Network.parse("10.0.0.0/33") is .None
+    assert Network.parse("x") is .None
+}
+
+test "metrics show swarm and request counts" {
+    let t = fresh()
+    let _ = send(mut t, 1, "/announce?$HASH&$PEER&port=1&left=0&event=started", "")
+    let _ = send(mut t, 2, "/announce?$HASH&$PEER&port=1&left=7", "")
+    let _ = send(mut t, 2, "/announce", "")
+    let out = send(mut t, 1, "/metrics", "")
+    assert has(out, b"text/plain; version=0.0.4")
+    assert has(out, b"\nbloodtracker_torrents 1\n")
+    assert has(out, b"\nbloodtracker_peers{role=\"seeder\"} 1\n")
+    assert has(out, b"\nbloodtracker_peers{role=\"leecher\"} 1\n")
+    assert has(out, b"\nbloodtracker_announces_total{event=\"started\"} 1\n")
+    assert has(out, b"\nbloodtracker_rejected_total{reason=\"invalid\"} 1\n")
+}
+
+test "other paths and methods are refused" {
+    let t = fresh()
+    assert has(send(mut t, 1, "/", ""), b"HTTP/1.1 404")
+    assert has(send(mut t, 1, "/health", ""), b"HTTP/1.1 200")
+}
+
+test "broken percent-encoding never reaches the tracker" {
+    let t = fresh()
+    assert has(send(mut t, 1, "/announce?info_hash=%0", ""), b"HTTP/1.1 400")
+    assert (try percent_decode(b"%0")).is_err()
+    assert (try percent_decode(b"%zz")).is_err()
+    assert std.bytes.eq(percent_decode(b"%41+%ff")?.view_of(), b"A+\xff")
+}

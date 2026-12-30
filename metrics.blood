@@ -1,0 +1,54 @@
+/// Counters and their Prometheus text form (exposition format 0.0.4). The server runs on one
+/// thread, so plain integers are enough.
+namespace bloodtracker
+
+pub const METRICS_TYPE: str = "text/plain; version=0.0.4; charset=utf-8"
+
+pub struct Metrics {
+    pub announce_update: u64 = 0,
+    pub announce_started: u64 = 0,
+    pub announce_completed: u64 = 0,
+    pub announce_stopped: u64 = 0,
+    pub scrapes: u64 = 0,
+    pub rejected_invalid: u64 = 0,
+    pub rejected_full: u64 = 0,
+    pub peers_returned: u64 = 0,
+    pub peers_expired: u64 = 0,
+    pub connections_accepted: u64 = 0,
+    pub connections_refused: u64 = 0,
+    pub connections_open: u64 = 0,
+}
+
+priv fn family(mut out: str, name: str, kind: str, help: str) {
+    out.push("# HELP bloodtracker_$name $help\n# TYPE bloodtracker_$name $kind\n")
+}
+
+/// One unlabeled series, header included.
+priv fn single(mut out: str, name: str, kind: str, help: str, value: u64) {
+    family(mut out, name, kind, help)
+    out.push("bloodtracker_$name $value\n")
+}
+
+pub fn render_metrics(m: Metrics, store: Store, uptime_s: u64) -> str {
+    let out: str = ""
+    family(mut out, "announces_total", "counter", "Accepted announces by event.")
+    out.push("bloodtracker_announces_total{event=\"update\"} ${m.announce_update}\n")
+    out.push("bloodtracker_announces_total{event=\"started\"} ${m.announce_started}\n")
+    out.push("bloodtracker_announces_total{event=\"completed\"} ${m.announce_completed}\n")
+    out.push("bloodtracker_announces_total{event=\"stopped\"} ${m.announce_stopped}\n")
+    single(mut out, "scrapes_total", "counter", "Answered scrapes.", m.scrapes)
+    family(mut out, "rejected_total", "counter", "Announces and scrapes answered with a failure reason.")
+    out.push("bloodtracker_rejected_total{reason=\"invalid\"} ${m.rejected_invalid}\n")
+    out.push("bloodtracker_rejected_total{reason=\"full\"} ${m.rejected_full}\n")
+    single(mut out, "peers_returned_total", "counter", "Peers handed out in announce responses.", m.peers_returned)
+    single(mut out, "peers_expired_total", "counter", "Peers dropped after not announcing in time.", m.peers_expired)
+    single(mut out, "torrents", "gauge", "Torrents currently tracked.", store.torrents())
+    family(mut out, "peers", "gauge", "Peers currently tracked by role.")
+    out.push("bloodtracker_peers{role=\"seeder\"} ${store.seeders()}\n")
+    out.push("bloodtracker_peers{role=\"leecher\"} ${store.leechers()}\n")
+    single(mut out, "connections_accepted_total", "counter", "TCP connections accepted.", m.connections_accepted)
+    single(mut out, "connections_refused_total", "counter", "TCP connections closed at the connection limit.", m.connections_refused)
+    single(mut out, "connections_open", "gauge", "TCP connections currently open.", m.connections_open)
+    single(mut out, "uptime_seconds", "gauge", "Seconds since the tracker started.", uptime_s)
+    out
+}

@@ -1,0 +1,106 @@
+namespace bloodtracker
+
+priv fn test_key() -> std.crypto.SipKey { std.crypto.SipKey.from_bytes([7u8; 16]) }
+
+priv fn hash_n(n: u64) -> Hash20 { Hash20 { a: n, b: 0, c: 0 } }
+
+priv fn peer_n(n: u32, seeder: bool, at: u64) -> Peer { Peer { ip: n, port: 1000, seeder, seen_s: at } }
+
+test "hash20 needs exactly 20 bytes and round-trips" {
+    let raw: [u8] = b"\x00\x01\xff456789abcdefghijk"
+    let .Some(h) = Hash20.from_bytes(raw) else { assert false; return }
+    let out = std.bytes.Bytes.new()
+    h.push_to(mut out)
+    assert std.bytes.eq(out, raw)
+    assert Hash20.from_bytes(raw[..19]) is .None
+}
+
+test "a leecher that completes becomes a seeder and counts once" {
+    let s = Store.new(.{}, test_key())
+    let h = hash_n(1)
+    assert s.announce(h, peer_n(1, false, 0), .Started)? == Counts { seeders: 0, leechers: 1, downloaded: 0 }
+    assert s.announce(h, peer_n(1, true, 1), .Completed)? == Counts { seeders: 1, leechers: 0, downloaded: 1 }
+    assert s.announce(h, peer_n(1, true, 2), .Completed)? == Counts { seeders: 1, leechers: 0, downloaded: 1 }
+}
+
+test "stopped removes the peer and never creates a torrent" {
+    let s = Store.new(.{}, test_key())
+    let _ = s.announce(hash_n(1), peer_n(1, false, 0), .Stopped)?
+    assert s.torrents() == 0
+    let _ = s.announce(hash_n(1), peer_n(1, false, 0), .Started)?
+    let _ = s.announce(hash_n(1), peer_n(1, false, 0), .Stopped)?
+    assert s.leechers() == 0
+}
+
+test "selection leaves out the asker, and seeders from seeders" {
+    let s = Store.new(.{}, test_key())
+    let h = hash_n(1)
+    for i in 1u32..=4 { let _ = s.announce(h, peer_n(i, i <= 2, 0), .Started)? }
+    let for_seeder = s.select(h, peer_n(1, true, 0), 50)
+    assert for_seeder.len() == 2
+    for p in for_seeder { assert !p.seeder }
+    let for_leecher = s.select(h, peer_n(3, false, 0), 50)
+    assert for_leecher.len() == 3
+    for p in for_leecher { assert p.ip != 3 }
+    assert s.select(h, peer_n(3, false, 0), 2).len() == 2
+}
+
+test "limits refuse new torrents and peers but keep known ones" {
+    let s = Store.new(Limits { max_torrents: 1, max_peers_per_torrent: 1 }, test_key())
+    let _ = s.announce(hash_n(1), peer_n(1, false, 0), .Started)?
+    assert (try s.announce(hash_n(2), peer_n(1, false, 0), .Started)).is_err()
+    assert (try s.announce(hash_n(1), peer_n(2, false, 0), .Started)).is_err()
+    assert (try s.announce(hash_n(1), peer_n(1, true, 0), .Completed)).is_ok()
+    assert s.torrents() == 1 && s.seeders() == 1 && s.leechers() == 0
+}
+
+test "peers expire after their time to live, and empty torrents go" {
+    let s = Store.new(Limits { peer_ttl_s: 100 }, test_key())
+    let _ = s.announce(hash_n(1), peer_n(1, true, 0), .Started)?
+    let _ = s.announce(hash_n(2), peer_n(2, false, 50), .Started)?
+    assert s.expire(100) == 0
+    assert s.expire(101) == 1
+    assert s.torrents() == 1 && s.seeders() == 0 && s.leechers() == 1
+    assert s.counts(hash_n(1)) is .None
+    assert s.counts(hash_n(2)) is .Some(_)
+}
+
+/// One peer as the plain reference model keeps it: a list, searched from the front.
+@derive(Copy)
+priv struct Row { torrent: u64, peer: Peer }
+
+test "random traffic matches a plain list" (seed: u64, mut t: std.Tape) {
+    let s = Store.new(Limits { peer_ttl_s: 20 }, test_key())
+    let rows: Vec<Row> = []
+    let now: u64 = 0
+    for _ in 0..150 {
+        now += t.pick(4)
+        let torrent: u64 = t.pick(4)
+        let p = peer_n(t.pick(6).to_u32(), t.pick(2) == 1, now)
+        let op: u64 = t.pick(8)
+        if op == 0 {
+            let _ = s.expire(now)
+            rows.retain({ r => r.peer.seen_s + 20 >= now })
+        } else {
+            let event: Event = if op == 1 { .Stopped } else if op == 2 { .Completed } else { .Update }
+            let _ = s.announce(hash_n(torrent), p, event)?
+            rows.retain({ r => r.torrent != torrent || r.peer.ip != p.ip })
+            if op != 1 { rows.push(Row { torrent, peer: p }) }
+        }
+        let seeders: u64 = 0
+        for r in rows { if r.peer.seeder { seeders += 1 } }
+        assert s.seeders() == seeders
+        assert s.leechers() == rows.len() - seeders
+        for h in 0u64..4 {
+            let want: u64 = 0
+            for r in rows { if r.torrent == h && r.peer.ip != 99 { want += 1 } }
+            let got = s.select(hash_n(h), peer_n(99, false, now), 100)
+            assert got.len() == want
+            for g in got {
+                let found: bool = false
+                for r in rows { if r.torrent == h && r.peer == g { found = true } }
+                assert found
+            }
+        }
+    }
+}

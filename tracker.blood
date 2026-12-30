@@ -1,0 +1,198 @@
+/// The BitTorrent HTTP protocol (BEP 3, BEP 23, BEP 48) over [[Store]], as an `http.Handler`.
+/// It does no I/O: the server sets `socket_ip` and `now_s` before it hands over a request.
+namespace bloodtracker
+
+pub struct Settings {
+    pub interval_s: u64 = 1_800,
+    pub min_interval_s: u64 = 900,
+    pub default_numwant: u64 = 50,
+    pub max_numwant: u64 = 200,
+    pub trusted_proxies: Vec<Network> = [],
+}
+
+pub struct Tracker {
+    pub store: Store,
+    pub settings: Settings,
+    pub metrics: Metrics,
+    pub socket_ip: u32,
+    pub now_s: u64,
+    priv started_s: u64,
+}
+
+/// Why a request gets a bencoded `failure reason`.
+@derive(Eq, Show)
+pub enum Refusal { Invalid(str), Full }
+
+pub fn Tracker.new(move settings: Settings, limits: Limits, key: std.crypto.SipKey, now_s: u64) -> Tracker {
+    Tracker { store: Store.new(limits, key), settings, metrics: Metrics {}, socket_ip: 0, now_s, started_s: now_s }
+}
+
+@derive(Copy)
+priv struct Announce { hash: Hash20, port: u16, left: u64, event: Event, numwant: u64 }
+
+/// The first value of `name`; broken percent-encoding refuses the request.
+priv fn field(query: [u8], name: str) -> Option<std.bytes.Bytes> fails { Refusal } {
+    try { query_first(query, name)? } catch { BadQuery {} => fail Refusal.Invalid("malformed query") }
+}
+
+priv fn hash_field(query: [u8], name: str) -> Hash20 fails { Refusal } {
+    let .Some(raw) = field(query, name)? else { fail Refusal.Invalid("missing $name") }
+    let .Some(hash) = Hash20.from_bytes(raw) else { fail Refusal.Invalid("$name must be 20 bytes") }
+    hash
+}
+
+priv fn parse_announce(query: [u8], settings: Settings) -> Announce fails { Refusal } {
+    let hash = hash_field(query, "info_hash")?
+    let _ = hash_field(query, "peer_id")?
+    let .Some(port_raw) = field(query, "port")? else { fail Refusal.Invalid("missing port") }
+    let port: u64 = parse_decimal(port_raw) ?? 0
+    if port == 0 || port > 65_535 { fail Refusal.Invalid("invalid port") }
+    // Without a usable `left` the peer counts as a leecher.
+    let left: u64 = 1
+    if field(query, "left")? is .Some(raw) { left = parse_decimal(raw) ?? 1 }
+    let event: Event = .Update
+    if field(query, "event")? is .Some(raw) {
+        let v: [u8] = raw.view_of()
+        if std.bytes.eq(v, b"started") { event = .Started }
+        else if std.bytes.eq(v, b"completed") { event = .Completed }
+        else if std.bytes.eq(v, b"stopped") { event = .Stopped }
+        else if v.len > 0 { fail Refusal.Invalid("invalid event") }
+    }
+    let numwant: u64 = settings.default_numwant
+    if field(query, "numwant")? is .Some(raw) {
+        // Clients send -1 for "your default".
+        numwant = std.num.min<u64>(parse_decimal(raw) ?? settings.default_numwant, settings.max_numwant)
+    }
+    Announce { hash, port: port.to_u16(), left, event, numwant }
+}
+
+priv fn push_int(mut out: std.bytes.Bytes, key: str, n: u64) {
+    push_key(mut out, key)
+    out.push_str("i")
+    out.push_u64(n)
+    out.push_str("e")
+}
+
+priv fn push_key(mut out: std.bytes.Bytes, key: str) {
+    out.push_u64(key.len())
+    out.push_str(":")
+    out.push_str(key)
+}
+
+/// The bencoded announce response for `query` from `ip`.
+pub fn Tracker.announce(mut t: Tracker, query: [u8], ip: Option<u32>) -> std.bytes.Bytes fails { Refusal } {
+    let a = parse_announce(query, t.settings)?
+    let .Some(addr) = ip else { fail Refusal.Invalid("only IPv4 is supported") }
+    let me = Peer { ip: addr, port: a.port, seeder: a.left == 0, seen_s: t.now_s }
+    let counts = try { t.store.announce(a.hash, me, a.event)? } catch { Full {} => fail Refusal.Full }
+    let want: u64 = if a.event is .Stopped { 0 } else { a.numwant }
+    let peers = t.store.select(a.hash, me, want)
+    match a.event {
+        .Update => t.metrics.announce_update += 1,
+        .Started => t.metrics.announce_started += 1,
+        .Completed => t.metrics.announce_completed += 1,
+        .Stopped => t.metrics.announce_stopped += 1,
+    }
+    t.metrics.peers_returned += peers.len()
+    let out = std.bytes.Bytes.with_capacity(128 + peers.len() * 6)
+    // Bencoded dictionary keys go in sorted order.
+    out.push_str("d")
+    push_int(mut out, "complete", counts.seeders)
+    push_int(mut out, "incomplete", counts.leechers)
+    push_int(mut out, "interval", t.settings.interval_s)
+    push_int(mut out, "min interval", t.settings.min_interval_s)
+    push_key(mut out, "peers")
+    out.push_u64(peers.len() * 6)
+    out.push_str(":")
+    for p in peers {
+        out.push_u32_be(p.ip)
+        out.push_u16_be(p.port)
+    }
+    out.push_str("e")
+    out
+}
+
+/// The bencoded scrape response. Unknown torrents are left out; a scrape of everything is refused.
+pub fn Tracker.scrape(mut t: Tracker, query: [u8]) -> std.bytes.Bytes fails { Refusal } {
+    let raws = try { query_values(query, "info_hash")? } catch { BadQuery {} => fail Refusal.Invalid("malformed query") }
+    if raws.len() == 0 { fail Refusal.Invalid("missing info_hash") }
+    let hashes: Vec<Hash20> = []
+    for raw in raws {
+        let .Some(h) = Hash20.from_bytes(raw) else { fail Refusal.Invalid("info_hash must be 20 bytes") }
+        hashes.push(h)
+    }
+    hashes.sort_by({ (x: Hash20, y: Hash20) -> Ordering =>
+        if x == y { Ordering.Equal } else if x.before(y) { Ordering.Less } else { Ordering.Greater }
+    })
+    let out = std.bytes.Bytes.new()
+    out.push_str("d5:filesd")
+    for i in 0..hashes.len() {
+        if i > 0 && hashes[i] == hashes[i - 1] { continue }
+        if t.store.counts(hashes[i]) is .Some(c) {
+            out.push_str("20:")
+            hashes[i].push_to(mut out)
+            out.push_str("d")
+            push_int(mut out, "complete", c.seeders)
+            push_int(mut out, "downloaded", c.downloaded)
+            push_int(mut out, "incomplete", c.leechers)
+            out.push_str("e")
+        }
+    }
+    out.push_str("ee")
+    t.metrics.scrapes += 1
+    out
+}
+
+/// Drops peers that stopped announcing.
+pub fn Tracker.expire(mut t: Tracker) {
+    let now: u64 = t.now_s
+    t.metrics.peers_expired += t.store.expire(now)
+}
+
+/// The bencoded failure for `r`. Clients show it only when it comes with status 200.
+priv fn Tracker.refuse(mut t: Tracker, r: Refusal) -> std.bytes.Bytes {
+    let reason: str = match r {
+        .Invalid(why) => { t.metrics.rejected_invalid += 1; why.clone() },
+        .Full => { t.metrics.rejected_full += 1; "tracker is full" },
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("d")
+    push_key(mut out, "failure reason")
+    push_key(mut out, reason)
+    out.push_str("e")
+    out
+}
+
+priv fn query_of(head: http.RequestHead, rx: [u8]) -> [u8] from { rx } {
+    let from: u64 = head.target.off.to_u64() + head.path_len.to_u64() + 1
+    let to: u64 = head.target.off.to_u64() + head.target.len.to_u64()
+    if from < to && to <= rx.len { rx[from..to] } else { b"" }
+}
+
+impl http.Handler for Tracker {
+    fn check_head(mut h: Self, head: http.RequestHead, rx: [u8], date: [u8], mut tx: std.bytes.Bytes) -> bool { true }
+
+    fn handle(mut h: Self, req: http.WireRequest, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) {
+        if !(req.head.method is .Get) {
+            http.write_bytes_response(mut tx, 405, "text/plain", b"", date, close)
+            return
+        }
+        let path: [u8] = http.path_bytes(rx, req.head)
+        let query: [u8] = query_of(req.head, rx)
+        if std.bytes.eq(path, b"/announce") {
+            let ip = client_ip(h.socket_ip, http.request_header(req, rx, "x-forwarded-for"), h.settings.trusted_proxies)
+            let body = h.announce(query, ip) catch { r => h.refuse(r) }
+            http.write_bytes_response(mut tx, 200, "text/plain", body, date, close)
+        } else if std.bytes.eq(path, b"/scrape") {
+            let body = h.scrape(query) catch { r => h.refuse(r) }
+            http.write_bytes_response(mut tx, 200, "text/plain", body, date, close)
+        } else if std.bytes.eq(path, b"/metrics") {
+            let text = render_metrics(h.metrics, h.store, h.now_s - h.started_s)
+            http.write_bytes_response(mut tx, 200, METRICS_TYPE, text, date, close)
+        } else if std.bytes.eq(path, b"/health") {
+            http.write_bytes_response(mut tx, 200, "text/plain", b"ok\n", date, close)
+        } else {
+            http.write_bytes_response(mut tx, 404, "text/plain", b"not found\n", date, close)
+        }
+    }
+}

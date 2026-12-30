@@ -1,0 +1,44 @@
+/// Which client an address belongs to when a reverse proxy sits in front.
+namespace bloodtracker
+
+/// An IPv4 network such as `172.18.0.0/16`.
+@derive(Copy, Eq, Show)
+pub struct Network { base: u32, mask: u32 }
+
+/// Parses `a.b.c.d` or `a.b.c.d/n`; `None` when it is neither.
+pub fn Network.parse(s: str) -> Option<Network> {
+    let slash: u64 = s.find("/") ?? s.len()
+    let ip: std.sys.Ipv4Addr = try { std.sys.Ipv4Addr.parse(s[..slash])? } catch { std.Malformed { .. } => return .None }
+    let bits: u64 = 32
+    if slash < s.len() {
+        let .Some(n) = parse_decimal(std.bytes.of_str(s[slash + 1..])) else { return .None }
+        if n > 32 { return .None }
+        bits = n
+    }
+    let mask: u32 = if bits == 0 { 0u32 } else { (0xffff_ffffu64 << (32 - bits)).to_u32() }
+    .Some(Network { base: ip.bits() & mask, mask })
+}
+
+pub fn Network.contains(n: Network, ip: u32) -> bool { (ip & n.mask) == n.base }
+
+priv fn trusted(nets: [Network], ip: u32) -> bool {
+    for n in nets { if n.contains(ip) { return true } }
+    false
+}
+
+/// The client's address. `X-Forwarded-For` counts only when the connection comes from a trusted
+/// proxy, and is read from the right: everything left of the last trusted hop is client input.
+/// `None` when a trusted proxy forwards something that is not IPv4.
+pub fn client_ip(socket_ip: u32, forwarded: Option<str>, nets: [Network]) -> Option<u32> {
+    if !trusted(nets, socket_ip) { return .Some(socket_ip) }
+    let .Some(list) = forwarded else { return .Some(socket_ip) }
+    let hops = list.split(",")
+    let i: u64 = hops.len()
+    let ip: u32 = socket_ip
+    while i > 0 {
+        i -= 1
+        ip = try { std.sys.Ipv4Addr.parse(hops[i].trim())?.bits() } catch { std.Malformed { .. } => return .None }
+        if !trusted(nets, ip) { return .Some(ip) }
+    }
+    .Some(ip)
+}
