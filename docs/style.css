@@ -456,6 +456,7 @@ td:first-child { white-space: nowrap; }
 
 /* --- small fixes on top of the shared sheet ------------------------------- */
 .step > div { min-width: 0; }
+@media (max-width: 900px) { .doc-layout { grid-template-columns: minmax(0, 1fr); } }
 .doc-body .code + p, .doc-body .table-wrap + p { margin-top: 20px; }
 .doc-body p + .code { margin-top: 16px; }
 @media (max-width: 640px) { .diagram { overflow-x: auto; } .diagram svg { min-width: 680px; } }
