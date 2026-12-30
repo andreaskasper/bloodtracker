@@ -7,7 +7,10 @@ services:
     network_mode: host
     environment:
       BT_PORT: 6969
+      # BT_THREADS: 2
+      # BT_ALLOWLIST: /lists/allow.txt
       # BT_TRUSTED_PROXIES: 127.0.0.1
+    # volumes: ["./lists:/lists:ro"]
     ulimits:
       nofile: 65536
     read_only: true

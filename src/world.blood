@@ -1,0 +1,101 @@
+/// What all threads share: the peers, everybody's counters, and the wish to stop.
+///
+/// The peers are spread over many small stores, each behind a lock of its own. Two announces wait
+/// for each other only when their torrents happen to share one, and housekeeping never holds up
+/// more than that one.
+namespace bloodtracker
+
+priv const SHARDS: u64 = 64
+
+pub struct World {
+    shards: Vec<std.sync.Mutex<Store>>,
+    /// One entry per thread, each updated by its owner.
+    priv board: std.sync.Mutex<Vec<Metrics>>,
+    priv stop: std.sync.Atomic<bool>,
+    priv key: std.crypto.SipKey,
+}
+
+/// An access list as it was read: the hashes, and what they mean.
+pub enum Rule { Open, Only(Vec<Hash20>), Except(Vec<Hash20>) }
+
+/// `limits.max_torrents` is divided among the stores, so the total is approximate.
+pub fn World.new(limits: Limits, key: std.crypto.SipKey, threads: u64) -> World {
+    let shards = Vec.new_linear<std.sync.Mutex<Store>>()
+    let each = Limits { max_torrents: (limits.max_torrents + SHARDS - 1) / SHARDS, ..limits }
+    for _ in 0..SHARDS { shards.push_linear(std.sync.Mutex.new(Store.new(each, key))) }
+    let board: Vec<Metrics> = []
+    for _ in 0..threads { board.push(Metrics {}) }
+    World { shards: move shards, board: std.sync.Mutex.new(move board), stop: std.sync.Atomic.new(false), key }
+}
+
+pub fn World.close(move w: World) {
+    let World { shards, board, stop, .. } = move w
+    Vec.drain_with(move shards, { move m => let _ = std.sync.Mutex.into_inner(move m); })
+    let _ = std.sync.Mutex.into_inner(move board)
+    let _ = std.sync.Atomic.into_inner(move stop)
+}
+
+/// Keyed as well: whoever could aim at one store could fill it and keep others out of it.
+@inline
+priv fn shard_of(hash: Hash20, key: std.crypto.SipKey) -> u64 { (std.SipHash.sip_hash(hash, key) >> 32) % SHARDS }
+
+pub fn World.announce(w: World, a: Announce, now_s: u64, random: u64, mut out: std.bytes.Bytes) -> Counts fails { Rejected } {
+    let done: Result<Counts, Rejected> = std.sync.Mutex.with(w.shards[shard_of(a.hash, w.key)], { mut s => try s.announce(a, now_s, random, mut out) })
+    done?
+}
+
+pub fn World.counts(w: World, hash: Hash20) -> Option<Counts> {
+    std.sync.Mutex.with(w.shards[shard_of(hash, w.key)], { mut s => s.counts(hash) })
+}
+
+pub fn World.totals(w: World) -> Totals {
+    let sum = Totals {}
+    for i in 0..SHARDS {
+        let t = std.sync.Mutex.with(w.shards[i], { mut s => s.totals() })
+        sum.torrents += t.torrents
+        sum.seeders += t.seeders
+        sum.leechers += t.leechers
+    }
+    sum
+}
+
+/// Expires the store that `turn` points at. Any 64 turns in a row cover all of them.
+pub fn World.expire(w: World, turn: u64, now_s: u64) -> u64 {
+    std.sync.Mutex.with(w.shards[turn % SHARDS], { mut s => s.expire(now_s) })
+}
+
+/// Installs an access list. Returns how many torrents had to go.
+pub fn World.restrict(w: World, rule: Rule) -> u64 {
+    let gone: u64 = 0
+    for i in 0..SHARDS {
+        let access: Access = match rule {
+            .Open => .Open,
+            .Only(list) => .Only(part_of(list, i, w.key)),
+            .Except(list) => .Except(part_of(list, i, w.key)),
+        }
+        gone += std.sync.Mutex.with(w.shards[i], { mut s => s.restrict(move access) })
+    }
+    gone
+}
+
+priv fn part_of(list: [Hash20], shard: u64, key: std.crypto.SipKey) -> std.SecureMap<Hash20, bool> {
+    let part = std.SecureMap.with_key<Hash20, bool>(key)
+    for h in list { if shard_of(h, key) == shard { part.insert(h, true) } }
+    part
+}
+
+/// Makes one thread's counters visible to all.
+pub fn World.publish(w: World, thread: u64, m: Metrics) {
+    std.sync.Mutex.with(w.board, { mut b => b[thread] = m.clone(); })
+}
+
+pub fn World.metrics(w: World) -> Metrics {
+    std.sync.Mutex.with(w.board, { mut b =>
+        let sum = Metrics {}
+        for m in b { sum.add(m) }
+        sum
+    })
+}
+
+pub fn World.ask_to_stop(w: World) { w.stop.store(true, .Release) }
+pub fn World.stopping(w: World) -> bool { w.stop.load(.Acquire) }

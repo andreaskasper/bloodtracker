@@ -31,7 +31,9 @@ test "what a tracker does not need is refused" {
     assert status_of("\r\n\r\n") == 405
     assert status_of("GET / HTTP/1.1\r\nContent-Length: 5\r\n\r\n") == 400
     assert status_of("GET / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n") == 400
-    assert status_of("GET / HTTP/1.1\r\nContent-Length: 0\r\n\r\n") == 0
+    assert status_of("GET / HTTP/1.1\r\ncontent-LENGTH:0 \r\n\r\n") == 0
+    assert status_of("GET / HTTP/1.1\rX\r\n\r\n") == 400
+    assert status_of("GET / HTTP/1.1\r\nA: b\rc\r\n\r\n") == 400
     assert status_of("GET /${"a".repeat(9000)}") == 431
 }
 
@@ -50,7 +52,11 @@ priv const PIECES: [str; 16] = [
 ]
 
 test "no input traps, and a finished request ends inside the buffer" (seed: u64, mut t: std.Tape) {
-    let tracker = Tracker.new(Settings { trusted_proxies: [Network { base: 0, mask: 0 }] }, .{}, std.crypto.SipKey.from_bytes([7u8; 16]), 0)
+    let key = std.crypto.SipKey.from_bytes([7u8; 16])
+    let tracker = Tracker.new(Settings { trusted_proxies: [Network { hi: 0, lo: 0, bits: 0 }] }, key, 0, 0)
+    let w = World.new(.{}, key, 1)
+    defer World.close(move w)
+    let ip: std.sys.IpAddr = .V4(std.sys.Ipv4Addr.from_bits(1))
     let finished: u64 = 0
     for _ in 0..200 {
         let buf = std.bytes.Bytes.new()
@@ -63,11 +69,18 @@ test "no input traps, and a finished request ends inside the buffer" (seed: u64,
             finished += 1
             assert req.end <= buf.len()
             let out = std.bytes.Bytes.new()
-            tracker.respond(buf, req, 1, mut out)
+            tracker.respond(w, buf, req, ip, mut out)
             assert std.bytes.starts_with(out, b"HTTP/1.1 ")
         }
         let out = std.bytes.Bytes.new()
-        let _ = tracker.datagram(buf, 1, mut out)
+        let _ = tracker.datagram(w, buf, ip, mut out)
+        let _ = try parse_hashes(buf)
     }
     assert finished > 0
+}
+
+test "a request that arrives byte by byte is recognised only when complete" {
+    let text = "GET /announce?x=1 HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n"
+    for n in 0..text.len() { assert parse_request(text[..n], 0) is .Partial }
+    assert parse_request(text, 0) is .Done { .. }
 }

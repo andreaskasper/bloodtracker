@@ -1,5 +1,5 @@
-/// Counters and their Prometheus text form (exposition format 0.0.4). The server runs on one
-/// thread, so plain integers are enough.
+/// Counters and their Prometheus text form (exposition format 0.0.4). Every thread counts for
+/// itself, so plain integers are enough.
 namespace bloodtracker
 
 pub const METRICS_TYPE: str = "text/plain; version=0.0.4; charset=utf-8"
@@ -15,11 +15,32 @@ pub struct Metrics {
     pub udp_dropped: u64 = 0,
     pub rejected_invalid: u64 = 0,
     pub rejected_full: u64 = 0,
+    pub rejected_denied: u64 = 0,
     pub peers_returned: u64 = 0,
     pub peers_expired: u64 = 0,
     pub connections_accepted: u64 = 0,
     pub connections_refused: u64 = 0,
     pub connections_open: u64 = 0,
+}
+
+/// Adds another thread's counters.
+pub fn Metrics.add(mut m: Metrics, o: Metrics) {
+    m.announce_update += o.announce_update
+    m.announce_started += o.announce_started
+    m.announce_completed += o.announce_completed
+    m.announce_stopped += o.announce_stopped
+    m.scrapes += o.scrapes
+    m.http_requests += o.http_requests
+    m.udp_requests += o.udp_requests
+    m.udp_dropped += o.udp_dropped
+    m.rejected_invalid += o.rejected_invalid
+    m.rejected_full += o.rejected_full
+    m.rejected_denied += o.rejected_denied
+    m.peers_returned += o.peers_returned
+    m.peers_expired += o.peers_expired
+    m.connections_accepted += o.connections_accepted
+    m.connections_refused += o.connections_refused
+    m.connections_open += o.connections_open
 }
 
 priv fn family(mut out: str, name: str, kind: str, help: str) {
@@ -32,7 +53,7 @@ priv fn single(mut out: str, name: str, kind: str, help: str, value: u64) {
     out.push("bloodtracker_$name $value\n")
 }
 
-pub fn render_metrics(m: Metrics, store: Store, uptime_s: u64) -> str {
+pub fn render_metrics(m: Metrics, now: Totals, threads: u64, uptime_s: u64) -> str {
     let out: str = ""
     family(mut out, "requests_total", "counter", "Requests answered, by protocol.")
     out.push("bloodtracker_requests_total{protocol=\"http\"} ${m.http_requests}\n")
@@ -47,15 +68,17 @@ pub fn render_metrics(m: Metrics, store: Store, uptime_s: u64) -> str {
     family(mut out, "rejected_total", "counter", "Announces and scrapes answered with a failure reason.")
     out.push("bloodtracker_rejected_total{reason=\"invalid\"} ${m.rejected_invalid}\n")
     out.push("bloodtracker_rejected_total{reason=\"full\"} ${m.rejected_full}\n")
+    out.push("bloodtracker_rejected_total{reason=\"denied\"} ${m.rejected_denied}\n")
     single(mut out, "peers_returned_total", "counter", "Peers handed out in announce responses.", m.peers_returned)
     single(mut out, "peers_expired_total", "counter", "Peers dropped after not announcing in time.", m.peers_expired)
-    single(mut out, "torrents", "gauge", "Torrents currently tracked.", store.torrents())
+    single(mut out, "torrents", "gauge", "Torrents currently tracked.", now.torrents)
     family(mut out, "peers", "gauge", "Peers currently tracked by role.")
-    out.push("bloodtracker_peers{role=\"seeder\"} ${store.seeders()}\n")
-    out.push("bloodtracker_peers{role=\"leecher\"} ${store.leechers()}\n")
+    out.push("bloodtracker_peers{role=\"seeder\"} ${now.seeders}\n")
+    out.push("bloodtracker_peers{role=\"leecher\"} ${now.leechers}\n")
     single(mut out, "connections_accepted_total", "counter", "TCP connections accepted.", m.connections_accepted)
     single(mut out, "connections_refused_total", "counter", "TCP connections closed at the connection limit.", m.connections_refused)
     single(mut out, "connections_open", "gauge", "TCP connections currently open.", m.connections_open)
+    single(mut out, "threads", "gauge", "Threads that answer requests.", threads)
     single(mut out, "uptime_seconds", "gauge", "Seconds since the tracker started.", uptime_s)
     out
 }

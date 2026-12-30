@@ -4,16 +4,18 @@ priv fn test_key() -> std.crypto.SipKey { std.crypto.SipKey.from_bytes([7u8; 16]
 
 priv fn hash_n(n: u8) -> Hash20 { Hash20 { raw: [n; 20] } }
 
+priv fn at4(ip: u32) -> Endpoint { Endpoint.new(.V4(std.sys.Ipv4Addr.from_bits(ip)), 1000) }
+
 /// Announces peer `ip`:1000 and asks for nobody.
-priv fn put(mut s: Store, h: u8, ip: u32, seeder: bool, event: Event, now: u64) -> Counts fails { Full } {
+priv fn put(mut s: Store, h: u8, ip: u32, seeder: bool, event: Event, now: u64) -> Counts fails { Rejected } {
     let out = std.bytes.Bytes.new()
-    s.announce(hash_n(h), peer_address(ip, 1000), seeder, event, now, 0, mut out)?
+    s.announce(Announce { hash: hash_n(h), from: at4(ip), seeder, event, want: 0 }, now, 0, mut out)?
 }
 
 /// The addresses that peer `ip`:1000 gets.
-priv fn ask(mut s: Store, h: u8, ip: u32, seeder: bool, now: u64, want: u64) -> Vec<u32> fails { Full } {
+priv fn ask(mut s: Store, h: u8, ip: u32, seeder: bool, now: u64, want: u64, random: u64) -> Vec<u32> fails { Rejected } {
     let out = std.bytes.Bytes.new()
-    let _ = s.announce(hash_n(h), peer_address(ip, 1000), seeder, .Update, now, want, mut out)?
+    let _ = s.announce(Announce { hash: hash_n(h), from: at4(ip), seeder, event: .Update, want }, now, random, mut out)?
     let ips: Vec<u32> = []
     assert out.len() % 6 == 0
     for i in 0..out.len() / 6 {
@@ -33,29 +35,29 @@ test "a leecher that completes becomes a seeder and counts once" {
 test "stopped removes the peer and never creates a torrent" {
     let s = Store.new(.{}, test_key())
     let _ = put(mut s, 1, 1, false, .Stopped, 0)?
-    assert s.torrents() == 0
+    assert s.totals().torrents == 0
     let _ = put(mut s, 1, 1, false, .Started, 0)?
     // It may have finished since: the role in the last message does not matter.
     let _ = put(mut s, 1, 1, true, .Stopped, 0)?
-    assert s.leechers() == 0 && s.seeders() == 0
+    assert s.totals().leechers == 0 && s.totals().seeders == 0
 }
 
 test "selection leaves out the asker, and seeders from seeders" {
     let s = Store.new(.{}, test_key())
     for i in 1u32..=4 { let _ = put(mut s, 1, i, i <= 2, .Started, 0)? }
-    let for_seeder = ask(mut s, 1, 1, true, 0, 50)?
+    let for_seeder = ask(mut s, 1, 1, true, 0, 50, 0)?
     assert for_seeder.len() == 2 && for_seeder.contains(3) && for_seeder.contains(4)
-    let for_leecher = ask(mut s, 1, 3, false, 0, 50)?
+    let for_leecher = ask(mut s, 1, 3, false, 0, 50, 0)?
     assert for_leecher.len() == 3 && !for_leecher.contains(3)
-    assert ask(mut s, 1, 3, false, 0, 2)?.len() == 2
+    assert ask(mut s, 1, 3, false, 0, 2, 0)?.len() == 2
 }
 
 test "selection from a large swarm is distinct, complete in number and reaches everyone" {
     let s = Store.new(.{}, test_key())
     for i in 1u32..=300 { let _ = put(mut s, 1, i, i % 3 == 0, .Started, 0)? }
     let seen: Set<u32> = Set.new<u32>()
-    for _ in 0..200 {
-        let got = ask(mut s, 1, 7, false, 0, 50)?
+    for round in 0..200 {
+        let got = ask(mut s, 1, 7, false, 0, 50, round * 0x9e37_79b9)?
         assert got.len() == 50
         let once: Set<u32> = Set.new<u32>()
         for ip in got {
@@ -73,7 +75,7 @@ test "limits refuse new torrents and peers but keep known ones" {
     assert (try put(mut s, 2, 1, false, .Started, 0)).is_err()
     assert (try put(mut s, 1, 2, false, .Started, 0)).is_err()
     assert (try put(mut s, 1, 1, true, .Completed, 0)).is_ok()
-    assert s.torrents() == 1 && s.seeders() == 1 && s.leechers() == 0
+    assert s.totals().torrents == 1 && s.totals().seeders == 1 && s.totals().leechers == 0
 }
 
 test "peers expire after their time to live, also when the timestamp wraps" (seed: u64) {
@@ -84,7 +86,7 @@ test "peers expire after their time to live, also when the timestamp wraps" (see
     let _ = put(mut s, 2, 2, false, .Started, base + 56)?
     assert s.expire(base + 80) == 0
     assert s.expire(base + 104) == 1
-    assert s.torrents() == 1 && s.seeders() == 0 && s.leechers() == 1
+    assert s.totals().torrents == 1 && s.totals().seeders == 0 && s.totals().leechers == 1
     assert s.counts(hash_n(1)) is .None
     assert s.counts(hash_n(2)) is .Some(_)
 }
@@ -113,15 +115,68 @@ test "random traffic matches a plain list" (seed: u64, mut t: std.Tape) {
         }
         let seeders: u64 = 0
         for r in rows { if r.seeder { seeders += 1 } }
-        assert s.seeders() == seeders
-        assert s.leechers() == rows.len() - seeders
+        assert s.totals().seeders == seeders
+        assert s.totals().leechers == rows.len() - seeders
         for h in 0u8..4 {
             let of: Vec<Row> = rows.filter({ r => r.torrent == h })
             if of.len() == 0 { continue }
-            let got = ask(mut s, h, 99, false, now, 100)?
+            let got = ask(mut s, h, 99, false, now, 100, now)?
             let _ = put(mut s, h, 99, false, .Stopped, now)?
             assert got.len() == of.len()
             for r in of { assert got.contains(r.ip) }
         }
     }
+}
+
+test "both address families share the counts but not the peers" {
+    let s = Store.new(.{}, test_key())
+    let six = Endpoint.new(.V6(std.sys.Ipv6Addr { hi: 0x2001_0db8_0000_0000, lo: 7 }), 1000)
+    let _ = put(mut s, 1, 1, true, .Started, 0)?
+    let out = std.bytes.Bytes.new()
+    let a = Announce { hash: hash_n(1), from: six, seeder: false, event: .Started, want: 50 }
+    assert s.announce(a, 0, 0, mut out)? == Counts { seeders: 1, leechers: 1, downloaded: 0 }
+    assert out.len() == 0
+    let other = Announce { from: Endpoint.new(.V6(std.sys.Ipv6Addr { hi: 0x2001_0db8_0000_0000, lo: 8 }), 0x1234), ..a }
+    assert s.announce(other, 0, 0, mut out)?.leechers == 2
+    assert std.bytes.eq(out, b"\x20\x01\x0d\xb8\0\0\0\0\0\0\0\0\0\0\0\x07\x03\xe8")
+    assert s.expire(10_000) == 3
+    assert s.totals() == Totals {}
+}
+
+test "IPv6 peers sort by address, then port, whatever their stamp" (seed: u64, mut t: std.Tape) {
+    let s = Store.new(.{}, test_key())
+    let known: Set<u64> = Set.new<u64>()
+    for i in 0u64..60 {
+        let hi: u64 = t.pick(2)
+        let lo: u64 = t.pick(3)
+        let port: u64 = t.pick(3) + 1
+        let from = Endpoint.new(.V6(std.sys.Ipv6Addr { hi, lo }), port.to_u16())
+        let gone: bool = t.pick(4) == 0
+        let out = std.bytes.Bytes.new()
+        let _ = s.announce(Announce { hash: hash_n(1), from, seeder: t.pick(2) == 1, event: if gone { .Stopped } else { .Update }, want: 0 }, i * 100, 0, mut out)?
+        let id: u64 = hi * 100 + lo * 10 + port
+        if gone { let _ = known.remove(id) } else { let _ = known.insert(id) }
+        let now = s.totals()
+        assert now.seeders + now.leechers == known.len()
+    }
+}
+
+test "access lists decide about new torrents and clear out old ones" {
+    let s = Store.new(.{}, test_key())
+    let _ = put(mut s, 1, 1, true, .Started, 0)?
+    let _ = put(mut s, 2, 1, false, .Started, 0)?
+    let _ = put(mut s, 3, 1, false, .Started, 0)?
+    let only = std.SecureMap.with_key<Hash20, bool>(test_key())
+    only.insert(hash_n(2), true)
+    assert s.restrict(.Only(move only)) == 2
+    assert s.totals() == Totals { torrents: 1, seeders: 0, leechers: 1 }
+    assert (try put(mut s, 1, 1, true, .Started, 0)) == Result<Counts, Rejected>.Err(Rejected.Denied)
+    assert (try put(mut s, 2, 5, true, .Started, 0)).is_ok()
+    let except = std.SecureMap.with_key<Hash20, bool>(test_key())
+    except.insert(hash_n(2), true)
+    assert s.restrict(.Except(move except)) == 1
+    assert (try put(mut s, 1, 1, true, .Started, 0)).is_ok()
+    assert (try put(mut s, 2, 1, true, .Started, 0)).is_err()
+    assert s.restrict(.Open) == 0
+    assert (try put(mut s, 2, 1, true, .Started, 0)).is_ok()
 }

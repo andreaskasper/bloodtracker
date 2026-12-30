@@ -4,14 +4,18 @@ priv const HASH: str = "info_hash=%00%01%FFaaaaaaaaaaaaaaaaa"
 priv const PEER: str = "peer_id=-BT0001-123456789012"
 
 priv fn fresh() -> Tracker {
-    Tracker.new(Settings { interval_s: 7, min_interval_s: 3 }, Limits {}, std.crypto.SipKey.from_bytes([7u8; 16]), 100)
+    Tracker.new(Settings { interval_s: 7, min_interval_s: 3 }, std.crypto.SipKey.from_bytes([7u8; 16]), 0, 100)
 }
 
+priv fn empty_world() -> World { World.new(Limits {}, std.crypto.SipKey.from_bytes([7u8; 16]), 1) }
+
+priv fn v4(ip: u32) -> std.sys.IpAddr { .V4(std.sys.Ipv4Addr.from_bits(ip)) }
+
 /// Runs one raw HTTP request through parser and tracker, as the server does.
-priv fn send(mut t: Tracker, ip: u32, target: str, headers: str) -> std.bytes.Bytes {
+priv fn send(mut t: Tracker, w: World, ip: u32, target: str, headers: str) -> std.bytes.Bytes {
     let text = "GET $target HTTP/1.1\r\nHost: t\r\n$headers\r\n"
     let out = std.bytes.Bytes.new()
-    if parse_request(text, 0) is .Done { req } { t.respond(text, req, ip, mut out) }
+    if parse_request(text, 0) is .Done { req } { t.respond(w, text, req, v4(ip), mut out) }
     out
 }
 
@@ -21,37 +25,45 @@ priv fn has(hay: std.bytes.Bytes, needle: [u8]) -> bool {
 
 test "announce answers a sorted bencoded dictionary with compact peers" {
     let t = fresh()
-    let first = send(mut t, 0x0102_0304, "/announce?$HASH&$PEER&port=6881&left=0&event=started", "")
+    let w = empty_world()
+    defer World.close(move w)
+    let first = send(mut t, w, 0x0102_0304, "/announce?$HASH&$PEER&port=6881&left=0&event=started", "")
     assert has(first, b"\r\n\r\nd8:completei1e10:incompletei0e8:intervali7e12:min intervali3e5:peers0:e")
-    let second = send(mut t, 0x0506_0708, "/announce?$HASH&$PEER&port=258&left=9&event=started", "")
+    let second = send(mut t, w, 0x0506_0708, "/announce?$HASH&$PEER&port=258&left=9&event=started", "")
     assert has(second, b"d8:completei1e10:incompletei1e8:intervali7e12:min intervali3e5:peers6:\x01\x02\x03\x04\x1a\xe1e")
 }
 
 test "bad announces get a failure reason" {
     let t = fresh()
-    assert has(send(mut t, 1, "/announce", ""), b"14:failure reason33:info_hash missing or not 20 bytes")
-    assert has(send(mut t, 1, "/announce?info_hash=abc&$PEER&port=1", ""), b"info_hash missing")
-    assert has(send(mut t, 1, "/announce?$HASH&$PEER&port=0", ""), b"port missing or invalid")
-    assert has(send(mut t, 1, "/announce?$HASH&$PEER&port=65536", ""), b"port missing or invalid")
-    assert has(send(mut t, 1, "/announce?$HASH&$PEER&port=1&event=nope", ""), b"unknown event")
+    let w = empty_world()
+    defer World.close(move w)
+    assert has(send(mut t, w, 1, "/announce", ""), b"14:failure reason33:info_hash missing or not 20 bytes")
+    assert has(send(mut t, w, 1, "/announce?info_hash=abc&$PEER&port=1", ""), b"info_hash missing")
+    assert has(send(mut t, w, 1, "/announce?$HASH&$PEER&port=0", ""), b"port missing or invalid")
+    assert has(send(mut t, w, 1, "/announce?$HASH&$PEER&port=65536", ""), b"port missing or invalid")
+    assert has(send(mut t, w, 1, "/announce?$HASH&$PEER&port=1&event=nope", ""), b"unknown event")
     assert t.metrics.rejected_invalid == 5
-    assert t.store.torrents() == 0
+    assert w.totals().torrents == 0
 }
 
 test "failures tell the client when to come back" {
     let t = fresh()
-    assert has(send(mut t, 1, "/announce", ""), b"HTTP/1.1 200")
-    assert has(send(mut t, 1, "/announce", ""), b"not 20 bytes8:intervali7ee")
+    let w = empty_world()
+    defer World.close(move w)
+    assert has(send(mut t, w, 1, "/announce", ""), b"HTTP/1.1 200")
+    assert has(send(mut t, w, 1, "/announce", ""), b"not 20 bytes8:intervali7ee")
 }
 
 test "addresses from old torrents work" {
     let t = fresh()
-    assert has(send(mut t, 1, "/announce.php?$HASH&$PEER&port=1", ""), b"d8:complete")
-    assert has(send(mut t, 1, "/scrape.php?$HASH", ""), b"d5:files")
+    let w = empty_world()
+    defer World.close(move w)
+    assert has(send(mut t, w, 1, "/announce.php?$HASH&$PEER&port=1", ""), b"d8:complete")
+    assert has(send(mut t, w, 1, "/scrape.php?$HASH", ""), b"d5:files")
 }
 
 test "intervals vary, and stay near the setting" {
-    let t = Tracker.new(Settings { interval_s: 1600 }, Limits {}, std.crypto.SipKey.from_bytes([7u8; 16]), 0)
+    let t = Tracker.new(Settings { interval_s: 1600 }, std.crypto.SipKey.from_bytes([7u8; 16]), 0, 0)
     let seen: Set<u64> = Set.new<u64>()
     for _ in 0..200 {
         let v = t.next_interval()
@@ -63,42 +75,58 @@ test "intervals vary, and stay near the setting" {
 
 test "numwant is honoured, and -1 means the default" {
     let t = fresh()
-    for i in 1u32..=5 { let _ = send(mut t, i, "/announce?$HASH&$PEER&port=1&left=1", "") }
-    assert has(send(mut t, 1, "/announce?$HASH&$PEER&port=1&left=1&numwant=0", ""), b"5:peers0:")
-    assert has(send(mut t, 1, "/announce?$HASH&$PEER&port=1&left=1&numwant=2", ""), b"5:peers12:")
-    assert has(send(mut t, 1, "/announce?$HASH&$PEER&port=1&left=1&numwant=-1", ""), b"5:peers24:")
+    let w = empty_world()
+    defer World.close(move w)
+    for i in 1u32..=5 { let _ = send(mut t, w, i, "/announce?$HASH&$PEER&port=1&left=1", "") }
+    assert has(send(mut t, w, 1, "/announce?$HASH&$PEER&port=1&left=1&numwant=0", ""), b"5:peers0:")
+    assert has(send(mut t, w, 1, "/announce?$HASH&$PEER&port=1&left=1&numwant=2", ""), b"5:peers12:")
+    assert has(send(mut t, w, 1, "/announce?$HASH&$PEER&port=1&left=1&numwant=-1", ""), b"5:peers24:")
 }
 
 test "scrape sorts and deduplicates, and refuses to list everything" {
     let t = fresh()
+    let w = empty_world()
+    defer World.close(move w)
     let b = "info_hash=bbbbbbbbbbbbbbbbbbbb"
     let a = "info_hash=aaaaaaaaaaaaaaaaaaaa"
-    let _ = send(mut t, 1, "/announce?$b&$PEER&port=1&left=0&event=completed", "")
-    let _ = send(mut t, 1, "/announce?$a&$PEER&port=1&left=5", "")
-    let out = send(mut t, 1, "/scrape?$b&$a&$b&info_hash=cccccccccccccccccccc", "")
+    let _ = send(mut t, w, 1, "/announce?$b&$PEER&port=1&left=0&event=completed", "")
+    let _ = send(mut t, w, 1, "/announce?$a&$PEER&port=1&left=5", "")
+    let out = send(mut t, w, 1, "/scrape?$b&$a&$b&info_hash=cccccccccccccccccccc", "")
     assert has(out, b"\r\n\r\nd5:filesd20:aaaaaaaaaaaaaaaaaaaad8:completei0e10:downloadedi0e10:incompletei1ee20:bbbbbbbbbbbbbbbbbbbbd8:completei1e10:downloadedi1e10:incompletei0eeee")
-    assert has(send(mut t, 1, "/scrape", ""), b"failure reason")
+    assert has(send(mut t, w, 1, "/scrape", ""), b"failure reason")
 }
 
+priv fn ip_of(text: str) -> std.sys.IpAddr { std.sys.IpAddr.parse(text) catch { std.Malformed { .. } => v4(0) } }
+
 test "forwarded addresses count only from a trusted proxy" {
-    let .Some(net) = Network.parse("10.0.0.0/8") else { assert false; return }
-    let nets = [net]
-    let proxy: u32 = 0x0a00_0001
-    assert client_ip(5, b"1.2.3.4", nets) == Option.Some(5u32)
-    assert client_ip(proxy, b"1.2.3.4", nets) == Option.Some(0x0102_0304u32)
-    assert client_ip(proxy, b"9.9.9.9, 1.2.3.4, 10.0.0.2", nets) == Option.Some(0x0102_0304u32)
-    assert client_ip(proxy, b"2001:db8::1", nets) is .None
-    assert client_ip(proxy, b"", nets) == Option.Some(proxy)
-    assert Network.parse("10.0.0.0/33") is .None
-    assert Network.parse("x") is .None
+    let nets: Vec<Network> = []
+    for text in ["10.0.0.0/8", "fd00::/8"] { if Network.parse(text) is .Some(n) { nets.push(n) } }
+    assert nets.len() == 2
+    for (socket, header, want) in [
+        ("0.0.0.5", "1.2.3.4", "0.0.0.5"),
+        ("10.0.0.1", "1.2.3.4", "1.2.3.4"),
+        ("10.0.0.1", "9.9.9.9, 1.2.3.4, 10.0.0.2", "1.2.3.4"),
+        ("10.0.0.1", "", "10.0.0.1"),
+        ("10.0.0.1", "2001:db8::1", "2001:db8::1"),
+        ("fd12::1", "::ffff:1.2.3.4", "1.2.3.4"),
+        ("fe12::1", "1.2.3.4", "fe12::1"),
+    ] {
+        assert client_ip(ip_of(socket), header, nets) == Option.Some(ip_of(want))
+    }
+    assert client_ip(ip_of("10.0.0.1"), b"unknown", nets) is .None
+    for bad in ["10.0.0.0/33", "fd00::/129", "x", "10.0.0.0/"] { assert Network.parse(bad) is .None }
+    let .Some(all) = Network.parse("0.0.0.0/0") else { assert false; return }
+    assert all.contains(ip_of("200.1.1.1")) && !all.contains(ip_of("2001:db8::1"))
 }
 
 test "metrics show swarm and request counts" {
     let t = fresh()
-    let _ = send(mut t, 1, "/announce?$HASH&$PEER&port=1&left=0&event=started", "")
-    let _ = send(mut t, 2, "/announce?$HASH&$PEER&port=1&left=7", "")
-    let _ = send(mut t, 2, "/announce", "")
-    let out = send(mut t, 1, "/metrics", "")
+    let w = empty_world()
+    defer World.close(move w)
+    let _ = send(mut t, w, 1, "/announce?$HASH&$PEER&port=1&left=0&event=started", "")
+    let _ = send(mut t, w, 2, "/announce?$HASH&$PEER&port=1&left=7", "")
+    let _ = send(mut t, w, 2, "/announce", "")
+    let out = send(mut t, w, 1, "/metrics", "")
     assert has(out, b"text/plain; version=0.0.4")
     assert has(out, b"\nbloodtracker_torrents 1\n")
     assert has(out, b"\nbloodtracker_peers{role=\"seeder\"} 1\n")
@@ -109,14 +137,18 @@ test "metrics show swarm and request counts" {
 
 test "other paths and methods are refused" {
     let t = fresh()
-    assert has(send(mut t, 1, "/", ""), b"HTTP/1.1 404")
-    assert has(send(mut t, 1, "/health", ""), b"HTTP/1.1 200")
+    let w = empty_world()
+    defer World.close(move w)
+    assert has(send(mut t, w, 1, "/", ""), b"HTTP/1.1 404")
+    assert has(send(mut t, w, 1, "/health", ""), b"HTTP/1.1 200")
 }
 
 test "the length header matches the body" {
     let t = fresh()
+    let w = empty_world()
+    defer World.close(move w)
     for target in ["/announce?$HASH&$PEER&port=1", "/announce", "/metrics", "/health", "/nope"] {
-        let out = send(mut t, 1, target, "")
+        let out = send(mut t, w, 1, target, "")
         let body: u64 = std.bytes.find(out, 0, out.len(), b"\r\n\r\n") + 4
         let at: u64 = std.bytes.find(out, 0, out.len(), b"Content-Length:") + 15
         let raw = out.to_str_range(at, std.bytes.find_byte(out, at, out.len(), '\r'))?
@@ -144,26 +176,28 @@ priv fn udp_announce(id: u64, port: u16, left: u64, event: u32, want: u32) -> st
     d
 }
 
-priv fn udp_connect(mut t: Tracker, ip: u32) -> u64 {
+priv fn udp_connect(mut t: Tracker, w: World, ip: std.sys.IpAddr) -> u64 {
     let d = std.bytes.Bytes.new()
     d.push_u64_be(0x417_2710_1980)
     d.push_u32_be(0u32)
     d.push_u32_be(5u32)
     let out = std.bytes.Bytes.new()
-    assert t.datagram(d, ip, mut out)
+    assert t.datagram(w, d, ip, mut out)
     assert out.len() == 16 && std.bytes.load_u32_be(out, 4) == 5
     std.bytes.load_u64_be(out, 8)
 }
 
 test "udp: connect, announce and scrape share the store with http" {
     let t = fresh()
+    let w = empty_world()
+    defer World.close(move w)
     let out = std.bytes.Bytes.new()
-    let a = udp_connect(mut t, 1)
-    assert t.datagram(udp_announce(a, 80, 0, 2, 0xffff_ffff), 1, mut out)
+    let a = udp_connect(mut t, w, v4(1))
+    assert t.datagram(w, udp_announce(a, 80, 0, 2, 0xffff_ffff), v4(1), mut out)
     assert out.len() == 20
-    let b = udp_connect(mut t, 2)
+    let b = udp_connect(mut t, w, v4(2))
     out.clear()
-    assert t.datagram(udp_announce(b, 81, 5, 0, 0xffff_ffff), 2, mut out)
+    assert t.datagram(w, udp_announce(b, 81, 5, 0, 0xffff_ffff), v4(2), mut out)
     // action, transaction, interval, leechers, seeders, then peer 0.0.0.1:80
     assert std.bytes.eq(out, b"\0\0\0\x01\0\0\0\x4d\0\0\0\x07\0\0\0\x01\0\0\0\x01\0\0\0\x01\0\x50")
     let scrape = std.bytes.Bytes.new()
@@ -173,20 +207,95 @@ test "udp: connect, announce and scrape share the store with http" {
     scrape.push_bytes([9u8; 20])
     scrape.push_bytes([8u8; 20])
     out.clear()
-    assert t.datagram(scrape, 2, mut out)
+    assert t.datagram(w, scrape, v4(2), mut out)
     assert out.len() == 32
     assert std.bytes.load_u32_be(out, 8) == 1 && std.bytes.load_u32_be(out, 16) == 1 && std.bytes.load_u32_be(out, 20) == 0
 }
 
 test "udp: a connection id belongs to one address and runs out" {
     let t = fresh()
+    let w = empty_world()
+    defer World.close(move w)
     let out = std.bytes.Bytes.new()
-    let id = udp_connect(mut t, 1)
-    assert !t.datagram(udp_announce(id, 80, 0, 0, 0), 2, mut out)
+    let id = udp_connect(mut t, w, v4(1))
+    assert !t.datagram(w, udp_announce(id, 80, 0, 0, 0), v4(2), mut out)
     t.now_s += 120
-    assert t.datagram(udp_announce(id, 80, 0, 0, 0), 1, mut out)
+    assert t.datagram(w, udp_announce(id, 80, 0, 0, 0), v4(1), mut out)
     t.now_s += 120
     out.clear()
-    assert !t.datagram(udp_announce(id, 80, 0, 0, 0), 1, mut out)
+    assert !t.datagram(w, udp_announce(id, 80, 0, 0, 0), v4(1), mut out)
     assert out.len() == 0 && t.metrics.udp_dropped == 2
+}
+
+test "IPv6 peers get peers6, and short UDP answers" {
+    let t = fresh()
+    let w = empty_world()
+    defer World.close(move w)
+    let text = "GET /announce?$HASH&$PEER&port=258&left=0 HTTP/1.1\r\n\r\n"
+    let .Done { req } = parse_request(text, 0) else { assert false; return }
+    let out = std.bytes.Bytes.new()
+    t.respond(w, text, req, ip_of("2001:db8::1"), mut out)
+    assert has(out, b"5:peers0:6:peers60:e")
+    out.clear()
+    let second = "GET /announce?$HASH&$PEER&port=5&left=1 HTTP/1.1\r\n\r\n"
+    let .Done { req: again } = parse_request(second, 0) else { assert false; return }
+    t.respond(w, second, again, ip_of("2001:db8::2"), mut out)
+    assert has(out, b"5:peers0:6:peers618:\x20\x01\x0d\xb8\0\0\0\0\0\0\0\0\0\0\0\x01\x01\x02e")
+    for i in 0u32..100 {
+        let ip: std.sys.IpAddr = .V6(std.sys.Ipv6Addr { hi: 1, lo: i.to_u64() })
+        let id = udp_connect(mut t, w, ip)
+        out.clear()
+        assert t.datagram(w, udp_announce(id, 80, 5, 2, 200), ip, mut out)
+        assert out.len() == 20 + std.num.min<u32>(i, 74).to_u64() * 18
+    }
+}
+
+test "a refused torrent says so over both protocols" {
+    let t = fresh()
+    let w = empty_world()
+    defer World.close(move w)
+    let _ = w.restrict(.Only(parse_hashes(b"# comment\n\n  0909090909090909090909090909090909090909 # nines\r\n")?))
+    assert has(send(mut t, w, 1, "/announce?$HASH&$PEER&port=1", ""), b"torrent not allowed on this tracker")
+    let id = udp_connect(mut t, w, v4(1))
+    let out = std.bytes.Bytes.new()
+    assert t.datagram(w, udp_announce(id, 80, 0, 0, 0), v4(1), mut out)
+    assert std.bytes.load_u32_be(out, 0) == 1
+    let _ = w.restrict(.Except(parse_hashes(b"0909090909090909090909090909090909090909")?))
+    out.clear()
+    assert t.datagram(w, udp_announce(id, 80, 0, 0, 0), v4(1), mut out)
+    assert std.bytes.load_u32_be(out, 0) == 3
+    assert t.metrics.rejected_denied == 2
+}
+
+test "access lists name the line that is wrong" {
+    assert parse_hashes(b"")?.len() == 0
+    // A BitTorrent v2 hash counts with its first 20 bytes.
+    let v2 = parse_hashes("ab".repeat(32))?
+    assert v2.len() == 1 && v2[0] == Hash20 { raw: [0xabu8; 20] }
+    assert (try parse_hashes(b"\n# x\nabc\n")) == Result<Vec<Hash20>, BadLine>.Err(BadLine { line: 3 })
+    assert (try parse_hashes("zz".repeat(20))).is_err()
+}
+
+test "counters of all threads add up" {
+    let w = World.new(Limits {}, std.crypto.SipKey.from_bytes([7u8; 16]), 2)
+    defer World.close(move w)
+    w.publish(0, Metrics { scrapes: 2, connections_open: 1 })
+    w.publish(1, Metrics { scrapes: 3 })
+    w.publish(1, Metrics { scrapes: 4 })
+    assert w.metrics().scrapes == 6 && w.metrics().connections_open == 1
+}
+
+test "similar hashes spread over all stores" {
+    let w = World.new(Limits { max_torrents: 3_000 }, std.crypto.SipKey.from_bytes([7u8; 16]), 1)
+    defer World.close(move w)
+    let out = std.bytes.Bytes.new()
+    let taken: u64 = 0
+    for i in 0u32..1_500 {
+        let raw: [u8; 20] = [0u8; 20]
+        raw[0] = (i & 255).to_u8()
+        raw[1] = (i >> 8).to_u8()
+        let a = Announce { hash: Hash20 { raw }, from: Endpoint.new(v4(1), 1), seeder: true, event: .Started, want: 0 }
+        if (try w.announce(a, 0, 0, mut out)).is_ok() { taken += 1 }
+    }
+    assert taken == 1_500 && w.totals().torrents == 1_500
 }

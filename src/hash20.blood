@@ -16,8 +16,6 @@ pub fn Hash20.at(src: [u8], at: u64) -> Hash20 requires at + 20 <= src.len {
 impl std.SipHash for Hash20 {
     @inline
     fn sip_hash(x: Self, key: std.crypto.SipKey) -> u64 {
-        let a: u64 = key.hash13_le(std.bytes.load_u64_le(x.raw, 0), 8)
-        let b: u64 = key.hash13_le(a ^ std.bytes.load_u64_le(x.raw, 8), 8)
-        key.hash13_le(b ^ std.bytes.load_u32_le(x.raw, 16).to_u64(), 8)
+        key.hash13(x.raw)
     }
 }

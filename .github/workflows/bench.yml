@@ -1,0 +1,25 @@
+name: Benchmark
+
+# By hand only: the runners are shared, so this shows how threads scale, not what your server can do.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  bench:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Blood and build
+        run: |
+          version=$(sed -n 's/.*toolchain: "\(.*\)".*/\1/p' src/package.blood)
+          git clone -q --depth 1 --branch "v$version" https://github.com/anomalyco/blood "$RUNNER_TEMP/blood"
+          sh "$RUNNER_TEMP/blood/tools/install/install.sh" --version "$version"
+          cd src && ~/.blood/bin/blood build --release -o ../build/bloodtracker
+      - run: test/bench/run.sh build/bloodtracker | tee -a "$GITHUB_STEP_SUMMARY"

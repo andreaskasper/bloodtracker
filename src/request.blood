@@ -31,28 +31,41 @@ priv fn span(from: u64, to: u64) -> std.bytes.Span { std.bytes.Span { off: from.
 @inline
 pub fn slice_of(buf: [u8], s: std.bytes.Span) -> [u8] from { buf } { buf[s.off.to_u64()..s.off.to_u64() + s.len.to_u64()] }
 
-/// Compares ASCII letters without case; `lower` is lower case already.
-priv fn same_word(raw: [u8], lower: [u8]) -> bool {
-    if raw.len != lower.len { return false }
-    for i in 0..raw.len {
+/// Whether `raw` starts with `lower`, ignoring the case of ASCII letters. `lower` is lower case.
+priv fn starts_with_word(raw: [u8], lower: [u8]) -> bool {
+    if raw.len < lower.len { return false }
+    for i in 0..lower.len {
         let b: u8 = raw[i]
-        if (if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }) != lower[i] { return false }
+        if b != lower[i] && !(b >= 'A' && b <= 'Z' && b + 32u8 == lower[i]) { return false }
     }
     true
 }
 
-/// Reads the request that starts at `from`.
+/// The value behind a header name of `n` bytes, without the blanks around it.
+priv fn header_value(buf: [u8], at: u64, n: u64, end: u64) -> std.bytes.Span {
+    let from: u64 = at + n
+    let to: u64 = end
+    while from < to && (buf[from] == ' ' || buf[from] == '\t') { from += 1 }
+    while to > from && (buf[to - 1] == ' ' || buf[to - 1] == '\t') { to -= 1 }
+    span(from, to)
+}
+
+/// Not finished: more bytes may help, unless there are too many already.
+priv fn unfinished(buf: [u8], from: u64) -> Parsed {
+    if buf.len - from >= MAX_HEAD { .Refused { status: 431 } } else { .Partial }
+}
+
+/// Reads the request that starts at `from`, in one pass from line to line.
 pub fn parse_request(buf: [u8], from: u64) -> Parsed requires from <= buf.len {
-    let blank: u64 = std.bytes.find(buf, from, buf.len, b"\r\n\r\n")
-    if blank == buf.len {
-        return if buf.len - from >= MAX_HEAD { .Refused { status: 431 } } else { .Partial }
-    }
-    if blank - from > MAX_HEAD { return .Refused { status: 431 } }
-    if !std.bytes.starts_with(buf[from..blank], b"GET ") { return .Refused { status: 405 } }
-    let line: u64 = std.bytes.find_byte(buf, from, blank, '\r')
     let target: u64 = from + 4
+    if buf.len < target { return .Partial }
+    if !std.bytes.starts_with(buf[from..buf.len], b"GET ") { return .Refused { status: 405 } }
+    let line: u64 = std.bytes.find_byte(buf, target, buf.len, '\r')
+    if line + 1 >= buf.len { return unfinished(buf, from) }
     // " HTTP/1.x"
-    if line < target + 10 || !std.bytes.eq(buf[line - 9..line - 1], b" HTTP/1.") { return .Refused { status: 400 } }
+    if line < target + 10 || buf[line + 1] != '\n' || !std.bytes.eq(buf[line - 9..line - 1], b" HTTP/1.") {
+        return .Refused { status: 400 }
+    }
     let stop: u64 = line - 9
     if buf[target] != '/' || std.bytes.find_byte(buf, target, stop, ' ') != stop { return .Refused { status: 400 } }
     let mark: u64 = std.bytes.find_byte(buf, target, stop, '?')
@@ -61,36 +74,41 @@ pub fn parse_request(buf: [u8], from: u64) -> Parsed requires from <= buf.len {
         query: if mark < stop { span(mark + 1, stop) } else { span(stop, stop) },
         forwarded: span(stop, stop),
         keep_alive: buf[line - 1] != '0',
-        end: blank + 4,
+        end: 0,
     }
     let at: u64 = line + 2
-    while at < blank {
-        let end: u64 = std.bytes.find_byte(buf, at, blank, '\r')
-        // The length of the few names that matter tells them apart from nearly all others.
-        let colon: u64 = std.bytes.find_byte(buf, at, end, ':')
-        let n: u64 = colon - at
-        if n == 10 || n == 14 || n == 15 || n == 17 {
-            let name: [u8] = buf[at..colon]
-            let v: u64 = colon + 1
-            while v < end && (buf[v] == ' ' || buf[v] == '\t') { v += 1 }
-            if n == 10 && same_word(name, b"connection") && v < end {
-                if same_word(buf[v..end], b"close") { req.keep_alive = false }
-                else if same_word(buf[v..end], b"keep-alive") { req.keep_alive = true }
-            } else if n == 15 && same_word(name, b"x-forwarded-for") {
-                req.forwarded = span(std.num.min<u64>(v, end), end)
-            } else if (n == 14 && same_word(name, b"content-length") && !std.bytes.eq(buf[v..end], b"0"))
-                || (n == 17 && same_word(name, b"transfer-encoding")) {
+    while true {
+        let end: u64 = std.bytes.find_byte(buf, at, buf.len, '\r')
+        if end + 1 >= buf.len { return unfinished(buf, from) }
+        if buf[end + 1] != '\n' { return .Refused { status: 400 } }
+        if end == at { break }
+        // The first letter rules out nearly all of the names that do not matter.
+        let first: u8 = buf[at] | 32u8
+        if first == 'c' {
+            let rest: [u8] = buf[at..end]
+            if starts_with_word(rest, b"connection:") {
+                let v: [u8] = slice_of(buf, header_value(buf, at, 11, end))
+                if v.len == 5 && starts_with_word(v, b"close") { req.keep_alive = false }
+                else if v.len == 10 && starts_with_word(v, b"keep-alive") { req.keep_alive = true }
+            } else if starts_with_word(rest, b"content-length:") {
                 // Nothing here takes a body, and guessing where it ends would desynchronise a proxy.
-                return .Refused { status: 400 }
+                if !std.bytes.eq(slice_of(buf, header_value(buf, at, 15, end)), b"0") { return .Refused { status: 400 } }
             }
+        } else if first == 'x' {
+            if starts_with_word(buf[at..end], b"x-forwarded-for:") { req.forwarded = header_value(buf, at, 16, end) }
+        } else if first == 't' {
+            if starts_with_word(buf[at..end], b"transfer-encoding:") { return .Refused { status: 400 } }
         }
-        at = std.num.min<u64>(end + 2, blank)
+        at = end + 2
     }
+    req.end = at + 2
+    if req.end - from > MAX_HEAD { return .Refused { status: 431 } }
     .Done { req }
 }
 
+/// The value of a hex digit, or 255.
 @inline
-priv fn hex_digit(b: u8) -> u8 {
+pub fn hex_digit(b: u8) -> u8 {
     if b >= '0' && b <= '9' { return b - '0' }
     let l: u8 = b | 32u8
     if l >= 'a' && l <= 'f' { l - 'a' + 10u8 } else { 255u8 }

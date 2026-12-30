@@ -103,40 +103,125 @@ def load(total=40_000, workers=32):
     return total / (time.time() - t)
 
 
-def main():
-    env = {**os.environ, "BT_PORT": str(PORT), "BT_TRUSTED_PROXIES": "127.0.0.0/8"}
-    bad = subprocess.run([sys.argv[1]], env={**env, "BT_PORT": "x"}, capture_output=True, text=True)
-    assert bad.returncode == 2 and "BT_PORT" in bad.stderr
-    p = subprocess.Popen([sys.argv[1]], env=env)
-    try:
+class Tracker:
+    """A running tracker, checked for a clean exit at the end."""
+
+    def __init__(self, **settings):
+        env = {**os.environ, "BT_PORT": str(PORT), "BT_TRUSTED_PROXIES": "127.0.0.0/8", **settings}
+        self.log = tempfile.TemporaryFile("w+")
+        self.p = subprocess.Popen([sys.argv[1]], env=env, stderr=self.log)
+
+    def __enter__(self):
         for _ in range(50):
             try:
-                get("/health"); break
+                get("/health")
+                return self
             except OSError:
+                assert self.p.poll() is None, self.output()
                 time.sleep(0.1)
+        raise AssertionError("tracker did not start")
+
+    def __exit__(self, kind, *_):
+        self.p.send_signal(signal.SIGTERM)
+        code = self.p.wait(5)
+        if kind is None:
+            assert code == 0, self.output()
+        else:
+            print(self.output())
+
+    def output(self):
+        self.log.seek(0)
+        return self.log.read()
+
+    def memory_mib(self):
+        line = next(l for l in open(f"/proc/{self.p.pid}/status") if l.startswith("VmRSS"))
+        return int(line.split()[1]) // 1024
+
+
+def refuses_bad_settings():
+    with tempfile.NamedTemporaryFile("w", suffix=".txt") as f:
+        f.write("# ok\nnot a hash\n")
+        f.flush()
+        for env, word in [({"BT_PORT": "x"}, "BT_PORT"), ({"BT_ALLOWLIST": f.name}, "line 2"),
+                          ({"BT_ALLOWLIST": "a", "BT_BLOCKLIST": "b"}, "BT_BLOCKLIST")]:
+            bad = subprocess.run([sys.argv[1]], env={**os.environ, **env}, capture_output=True, text=True, timeout=5)
+            assert bad.returncode == 2 and word in bad.stderr, (env, bad)
+
+
+def access_list():
+    """Allows one torrent, then swaps the list while the tracker runs."""
+    def hexed(i):
+        return f"{i:020d}".encode().hex()
+
+    def reload_and_wait(t, text, expected):
+        f.seek(0), f.truncate(), f.write(text), f.flush()
+        t.p.send_signal(signal.SIGHUP)
+        end = time.time() + 5
+        while expected not in t.output() and time.time() < end:
+            time.sleep(0.05)
+        assert expected in t.output(), t.output()
+
+    with tempfile.NamedTemporaryFile("w+", suffix=".txt") as f:
+        f.write(hexed(1) + "\n"), f.flush()
+        with Tracker(BT_ALLOWLIST=f.name) as t:
+            assert get(announce(1)).startswith(b"d8:complete")
+            assert b"not allowed" in get(announce(2))
+            reload_and_wait(t, hexed(2) + "  # swapped\n", "1 tracked torrents dropped")
+            assert b"not allowed" in get(announce(1))
+            assert get(announce(2)).startswith(b"d8:complete")
+            reload_and_wait(t, "garbage\n", "keeping the old one")
+            assert get(announce(2)).startswith(b"d8:complete")
+
+
+def ipv6():
+    """True unless the machine has no IPv6."""
+    try:
+        socket.create_connection(("::1", PORT), 2).close()
+    except OSError:
+        return False
+    url = f"http://[::1]:{PORT}"
+    for port in (258, 259):
+        got = urllib.request.urlopen(url + announce(77, port=port), timeout=5).read()
+    assert got.endswith(b"5:peers0:6:peers618:" + bytes(15) + b"\x01\x01\x02e"), got
+    swarm = get(f"/scrape?info_hash={77:020d}")
+    assert b"10:incompletei2e" in swarm, swarm
+    return True
+
+
+def main():
+    refuses_bad_settings()
+    print("ok: bad settings stop the start")
+    with Tracker() as t:
         swarm_download(BASE + "/announce", 1)
         print("ok: libtorrent download over HTTP")
-        before = metrics()[("bloodtracker_requests_total", "http")]
         swarm_download(f"udp://127.0.0.1:{PORT}/announce", 2)
-        assert metrics()[("bloodtracker_requests_total", "udp")] >= 4 and before > 0
+        assert metrics()[("bloodtracker_requests_total", "udp")] >= 4
         print("ok: libtorrent download over UDP")
         get(announce(1, port=80, left=0), {"X-Forwarded-For": "1.2.3.4"})
         assert get(announce(1), {"X-Forwarded-For": "5.6.7.8"}).endswith(b"5:peers6:\x01\x02\x03\x04\x00\x50e")
         print("ok: X-Forwarded-For from a trusted proxy")
+        print("ok: IPv6" if ipv6() else "skipped: no IPv6 on this machine")
         hostile_connections()
         print("ok: garbage, oversized, stalled and pipelined requests")
         rate = load()
         m = metrics()
-        rss = next(l for l in open(f"/proc/{p.pid}/status") if l.startswith("VmRSS")).split()[1]
-        print(f"ok: load, {rate:.0f} announces/s (limited by this Python client), RSS {int(rss) // 1024} MiB")
+        print(f"ok: load, {rate:.0f} announces/s (limited by this Python client), {t.memory_mib()} MiB")
         time.sleep(2.5)
         assert metrics()[("bloodtracker_connections_open",)] == 0, "connections leaked"
         assert m[("bloodtracker_torrents",)] >= 500
         print("ok: metrics parse, no leaked connections")
-    finally:
-        p.send_signal(signal.SIGTERM)
-        assert p.wait(5) == 0
     print("ok: clean exit on SIGTERM")
+    access_list()
+    print("ok: access list, reloaded while running")
+    with Tracker(BT_THREADS="3") as t:
+        load()
+        time.sleep(1.2)  # Threads publish their counters twice a second.
+        m = metrics()
+        assert m[("bloodtracker_threads",)] == 3
+        assert m[("bloodtracker_announces_total", "update")] == 40_000, m
+        assert m[("bloodtracker_peers", "seeder")] + m[("bloodtracker_peers", "leecher")] == 500 * 32
+        swarm_download(f"udp://127.0.0.1:{PORT}/announce", 1)
+        print("ok: three threads, one swarm, nothing lost")
 
 
 main()

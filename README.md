@@ -1,8 +1,8 @@
 # bloodtracker
 
 A BitTorrent tracker written in [Blood](https://blood-lang.org/) that puts speed
-first and stays small: HTTP and UDP on one port, everything in RAM, two million
-peers in 31 MB.
+first and stays small: HTTP and UDP on one port, IPv4 and IPv6, everything in
+RAM, two million peers in 33 MB.
 
 
 ### Status & Stats
@@ -36,24 +36,31 @@ that is overhead, and a fast tracker is mostly a matter of leaving it out.
 ```
 
 - **Language:** Blood 0.0.28, standard library only, no dependencies
-- **Protocols:** HTTP (BEP 3, 23, 48) and UDP (BEP 15) on port `6969`, IPv4
+- **Protocols:** HTTP (BEP 3, 7, 23, 48) and UDP (BEP 15) on port `6969`,
+  IPv4 and IPv6
+- **Access:** open to all, or an allow list or block list that reloads while
+  running
 - **State:** in memory only; nothing about a peer is written to disk or logged
-- **Footprint:** one thread, a binary of about 570 KB, 2.3 MB of RAM when idle
+- **Footprint:** a binary of about 620 KB, 2.6 MB of RAM when idle, an image of
+  under 4 MB
 
 ## How fast
 
-One core of a 2.1 GHz Xeon VM, with the load generator on the other one. 20,000
+One thread on a 2.1 GHz Xeon VM, with the load generator on the other one. 20,000
 torrents, 50 peers wanted per announce.
 
 | | Requests per second | Tracker's own CPU time | With the kernel's |
 | --- | ---: | ---: | ---: |
-| UDP announce | 270,000 – 340,000 | 1.1 µs | 3.1 µs |
-| HTTP, connection kept open | 120,000 – 170,000 | 1.7 µs | 6 µs |
-| HTTP, new connection each time | 44,000 – 52,000 | 2.3 µs | 13 µs |
+| UDP announce | 265,000 – 305,000 | 1.3 µs | 3.5 µs |
+| HTTP, connection kept open | 125,000 – 165,000 | 1.9 µs | 6.5 µs |
+| HTTP, new connection each time | 47,000 – 51,000 | 2.2 µs | 13.5 µs |
 
 The last row is limited by the load generator, not by the tracker. Numbers from
 a shared VM move by 20 % between runs; repeat them on your machine with
-[`test/bench/`](test/bench).
+`test/bench/run.sh build/bloodtracker`. A UDP answer takes about 2,200
+instructions from packet to packet, an HTTP answer about 4,400.
+
+@@THREADS@@
 
 What makes the difference:
 
@@ -65,10 +72,13 @@ What makes the difference:
 - **A new connection costs four system calls:** accept, receive, send, close.
   The answer is out before the poller hears of the connection.
 - **UDP needs two,** and no connection state in the kernel at all.
+- **Threads hardly meet.** Each has its own sockets on the same port. The peers
+  are split into 64 stores with a lock each, and a separate thread does the
+  cleaning up.
 
 Several of these ideas come from the authors of opentracker and their talk
-[Tracker fahrn](https://www.youtube.com/watch?v=Vzh8F408CJg) at 24C3 (2007, in
-German), which is still the best hour on the subject.
+[Tracker fahrn](https://media.ccc.de/v/24c3-2355-de-trecker_fahrn) at 24C3 (2007,
+in German), which is still the best hour on the subject.
 
 ## Quick start
 
@@ -104,12 +114,16 @@ with a message instead of being replaced.
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `BT_PORT` | `6969` | TCP and UDP port, on all IPv4 addresses |
+| `BT_PORT` | `6969` | TCP and UDP port, on all addresses |
+| `BT_THREADS` | `1` | Threads that answer requests. One is plenty for most trackers. |
 | `BT_UDP` | `1` | `0` turns UDP off |
+| `BT_IPV6` | `1` | `0` turns IPv6 off. Without IPv6 on the machine it is skipped by itself. |
+| `BT_ALLOWLIST` | — | File with the only torrents to track |
+| `BT_BLOCKLIST` | — | File with torrents not to track. Use one of the two. |
 | `BT_INTERVAL` | `1800` | Seconds between announces. Each answer varies by up to 1/16, so that clients do not return in waves. |
 | `BT_MIN_INTERVAL` | half the interval | Shortest interval a client may use |
 | `BT_PEER_TTL` | 1.5 intervals | Seconds until a silent peer is dropped |
-| `BT_MAX_TORRENTS` | `1000000` | New torrents are refused beyond this |
+| `BT_MAX_TORRENTS` | `1000000` | New torrents are refused beyond about this many |
 | `BT_MAX_PEERS_PER_TORRENT` | `20000` | New peers are refused beyond this |
 | `BT_MAX_CONNECTIONS` | `900` | HTTP connections waiting at the same time. Keep it below `ulimit -n`. |
 | `BT_TRUSTED_PROXIES` | — | Addresses or networks whose `X-Forwarded-For` counts, comma separated |
@@ -118,6 +132,19 @@ with a message instead of being replaced.
 > example `172.18.0.0/16` for a Docker network. Without it every peer appears to
 > have the proxy's address, and nobody finds anybody. UDP does not go through a
 > web proxy at all: publish that port directly.
+
+### Allow list and block list
+
+One `info_hash` in hex per line; `#` starts a comment.
+
+```
+# Debian 13.2 netinst amd64
+0123456789abcdef0123456789abcdef01234567
+```
+
+After a change, send `SIGHUP`: `docker compose kill -s HUP bloodtracker` or
+`systemctl reload bloodtracker`. Torrents that are no longer allowed go at once.
+If the new file has a mistake, the log names the line and the old list stays.
 
 ## Metrics
 
@@ -128,14 +155,14 @@ All names start with `bloodtracker_`.
 | `requests_total` | counter | `protocol`: `http`, `udp` |
 | `announces_total` | counter | `event`: `update`, `started`, `completed`, `stopped` |
 | `scrapes_total` | counter | |
-| `rejected_total` | counter | `reason`: `invalid`, `full` |
+| `rejected_total` | counter | `reason`: `invalid`, `full`, `denied` |
 | `udp_dropped_total` | counter | |
 | `torrents` | gauge | |
 | `peers` | gauge | `role`: `seeder`, `leecher` |
 | `peers_returned_total`, `peers_expired_total` | counter | |
 | `connections_open` | gauge | |
 | `connections_accepted_total`, `connections_refused_total` | counter | |
-| `uptime_seconds` | gauge | |
+| `threads`, `uptime_seconds` | gauge | |
 
 ```yaml
 scrape_configs:
@@ -149,12 +176,15 @@ Block the path in a proxy or firewall if the totals should stay private.
 
 ## What it does not do
 
-- **No allow list.** It tracks every hash that anybody announces. If that is not
-  what you want, do not put it on the open internet yet.
-- **No IPv6, no HTTPS.** A reverse proxy adds HTTPS.
+- **No HTTPS.** A reverse proxy adds it.
 - **No persistence.** After a restart the peers return with their next announce.
   Download counts start again at zero, also when a torrent's last peer is gone.
-- **One thread.** See the [roadmap](https://andreaskasper.github.io/bloodtracker/roadmap.html).
+- **No invented peers.** Some trackers mix random addresses into their answers.
+  Those belong to real people who have nothing to do with it.
+
+Without an allow list the tracker is open: it tracks every hash that anybody
+announces. Think about whether you want that before you open the port to the
+internet.
 
 ## Build from source
 
@@ -187,14 +217,16 @@ python3 test/e2e.py build/bloodtracker
 ├── docs/                     # the documentation site
 ├── test/
 │   ├── e2e.py                # real clients, hostile input, load
-│   └── bench/                # load generators for HTTP and UDP, in C
+│   └── bench/                # load generators for HTTP and UDP
 └── src/
-    ├── main.blood            # environment, sockets, exit codes
-    ├── server.blood          # event loop for both protocols
+    ├── main.blood            # environment, threads, signals
+    ├── server.blood          # event loop of a thread, both protocols
     ├── request.blood         # HTTP parser, percent-decoding
     ├── tracker.blood         # announce, scrape, HTTP responses
     ├── udp.blood             # UDP protocol and connection ids
-    ├── swarm.blood           # the peer store
+    ├── swarm.blood           # peers of a torrent, both address families
+    ├── world.blood           # what the threads share: stores, counters
+    ├── access.blood          # allow list and block list
     ├── hash20.blood          # info_hash
     ├── proxy.blood           # client address behind a proxy
     ├── metrics.blood         # counters and exposition format

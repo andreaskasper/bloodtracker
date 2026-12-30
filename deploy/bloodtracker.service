@@ -5,6 +5,7 @@ Wants=network-online.target
 
 [Service]
 ExecStart=/usr/local/bin/bloodtracker
+ExecReload=/bin/kill -HUP $MAINPID
 Environment=BT_PORT=6969 BT_MAX_CONNECTIONS=60000
 DynamicUser=yes
 LimitNOFILE=65536
@@ -14,7 +15,7 @@ ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes
 NoNewPrivileges=yes
-RestrictAddressFamilies=AF_INET
+RestrictAddressFamilies=AF_INET AF_INET6
 
 [Install]
 WantedBy=multi-user.target

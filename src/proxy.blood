@@ -1,38 +1,60 @@
 /// Which client an address belongs to when a reverse proxy sits in front.
 namespace bloodtracker
 
-/// An IPv4 network such as `172.18.0.0/16`.
+/// A network such as `172.18.0.0/16` or `fd00::/8`. IPv4 is kept in its IPv6-mapped form.
 @derive(Copy, Eq, Show)
-pub struct Network { base: u32, mask: u32 }
+pub struct Network { hi: u64, lo: u64, bits: u64 }
 
-/// Parses `a.b.c.d` or `a.b.c.d/n`; `None` when it is neither.
-pub fn Network.parse(s: str) -> Option<Network> {
-    let slash: u64 = s.find("/") ?? s.len()
-    let ip: std.sys.Ipv4Addr = try { std.sys.Ipv4Addr.parse(s[..slash])? } catch { std.Malformed { .. } => return .None }
-    let bits: u64 = 32
-    if slash < s.len() {
-        let .Some(n) = parse_decimal(std.bytes.of_str(s[slash + 1..])) else { return .None }
-        if n > 32 { return .None }
-        bits = n
+/// An IPv4 address that arrives in IPv6 clothes (`::ffff:1.2.3.4`) counts as IPv4.
+pub fn plain(ip: std.sys.IpAddr) -> std.sys.IpAddr {
+    if ip is .V6(a) && a.hi == 0 && (a.lo >> 32) == 0xffff {
+        return .V4(std.sys.Ipv4Addr.from_bits((a.lo & 0xffff_ffff).to_u32()))
     }
-    let mask: u32 = if bits == 0 { 0u32 } else { (0xffff_ffffu64 << (32 - bits)).to_u32() }
-    .Some(Network { base: ip.bits() & mask, mask })
+    ip
 }
 
-pub fn Network.contains(n: Network, ip: u32) -> bool { (ip & n.mask) == n.base }
+priv fn mapped(ip: std.sys.IpAddr) -> (u64, u64) {
+    match ip {
+        .V4(a) => (0, 0xffff_0000_0000 | a.bits().to_u64()),
+        .V6(a) => (a.hi, a.lo),
+    }
+}
 
-priv fn trusted(nets: [Network], ip: u32) -> bool {
+/// The upper `bits` of 64, at most all of them.
+priv fn mask(bits: u64) -> u64 { if bits == 0 { 0 } else if bits >= 64 { std.u64.MAX } else { std.u64.MAX << (64 - bits) } }
+
+/// Parses an address with an optional `/n`; `None` when it is neither.
+pub fn Network.parse(s: str) -> Option<Network> {
+    let slash: u64 = s.find("/") ?? s.len()
+    let ip = try { std.sys.IpAddr.parse(s[..slash])? } catch { std.Malformed { .. } => return .None }
+    let most: u64 = if ip is .V4(_) { 32 } else { 128 }
+    let bits: u64 = most
+    if slash < s.len() {
+        let .Some(n) = parse_decimal(std.bytes.of_str(s[slash + 1..])) else { return .None }
+        if n > most { return .None }
+        bits = n
+    }
+    let all: u64 = bits + 128 - most
+    let (hi, lo) = mapped(ip)
+    .Some(Network { hi: hi & mask(all), lo: lo & mask(std.u64.saturating_sub(all, 64)), bits: all })
+}
+
+pub fn Network.contains(n: Network, ip: std.sys.IpAddr) -> bool {
+    let (hi, lo) = mapped(ip)
+    (hi & mask(n.bits)) == n.hi && (lo & mask(std.u64.saturating_sub(n.bits, 64))) == n.lo
+}
+
+priv fn trusted(nets: [Network], ip: std.sys.IpAddr) -> bool {
     for n in nets { if n.contains(ip) { return true } }
     false
 }
 
 /// The client's address. `X-Forwarded-For` counts only when the connection comes from a trusted
 /// proxy, and is read from the right: everything left of the last trusted hop is client input.
-/// `None` when a trusted proxy forwards something that is not IPv4.
-pub fn client_ip(socket_ip: u32, forwarded: [u8], nets: [Network]) -> Option<u32> {
+/// `None` when a trusted proxy forwards something that is no address.
+pub fn client_ip(socket_ip: std.sys.IpAddr, forwarded: [u8], nets: [Network]) -> Option<std.sys.IpAddr> {
     if nets.len == 0 || forwarded.len == 0 || !trusted(nets, socket_ip) { return .Some(socket_ip) }
     let end: u64 = forwarded.len
-    let ip: u32 = socket_ip
     loop {
         let from: u64 = end
         while from > 0 && forwarded[from - 1] != ',' { from -= 1 }
@@ -40,7 +62,7 @@ pub fn client_ip(socket_ip: u32, forwarded: [u8], nets: [Network]) -> Option<u32
         let b: u64 = end
         while a < b && forwarded[a] == ' ' { a += 1 }
         while b > a && forwarded[b - 1] == ' ' { b -= 1 }
-        ip = try { std.sys.Ipv4Addr.parse_bytes(forwarded[a..b])?.bits() } catch { std.Malformed { .. } => return .None }
+        let ip = plain(try { std.sys.IpAddr.parse_bytes(forwarded[a..b])? } catch { std.Malformed { .. } => return .None })
         if from == 0 || !trusted(nets, ip) { return .Some(ip) }
         end = from - 1
     }

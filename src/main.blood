@@ -24,15 +24,56 @@ priv fn env_networks(name: str) -> Vec<Network> needs { std.sys.Env } fails { Ba
     nets
 }
 
-priv fn run() needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, std.sys.Stdio, std.os.Libc, TrackerSys }
-    fails { BadConfig, std.sys.IoError, std.os.Errno } {
+/// The access list the environment asks for.
+priv fn env_access() -> AccessSource needs { std.sys.Env } fails { BadConfig } {
+    match (std.sys.Env.var("BT_ALLOWLIST"), std.sys.Env.var("BT_BLOCKLIST")) {
+        (.None, .None) => .Everyone,
+        (.Some(path), .None) => .Allow(path),
+        (.None, .Some(path)) => .Block(path),
+        (.Some(_), .Some(path)) => fail BadConfig { name: "BT_BLOCKLIST", value: "$path (use either this or BT_ALLOWLIST)" },
+    }
+}
+
+/// What a thread takes along.
+priv linear struct Job { world: std.sync.Shared<World>, sockets: Sockets, tracker: Tracker, max_conns: u64 }
+
+/// The body of a serving thread. If it fails, the whole tracker stops: running on with fewer
+/// sockets would lose the clients that the kernel deals to the missing one.
+priv fn work(move job: Job) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, TrackerSys } {
+    let Job { world, sockets, tracker, max_conns } = move job
+    let problem: str = std.sync.Shared.with(world, { w =>
+        let text: str = try { serve(w, sockets, mut tracker, max_conns)?; "" } catch { std.sys.IoError { path, kind } => "$path: $kind" }
+        w.ask_to_stop()
+        text
+    })
+    std.sync.Shared.release_with(move world, { move w => World.close(move w) })
+    close_sockets(sockets)
+    problem
+}
+
+priv fn say(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("bloodtracker: $text") }
+
+/// Loads the access list into the running tracker and says what came of it.
+priv fn reload(world: std.sync.Shared<World>, access: AccessSource) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, BadList } {
+    let rule = access.load()?
+    let n: u64 = match rule { .Open => return, .Only(l) => l.len(), .Except(l) => l.len() }
+    let gone: u64 = std.sync.Shared.with(world, { w => w.restrict(rule) })
+    say("access list with $n torrents loaded, $gone tracked torrents dropped")
+}
+
+priv fn run() needs {
+    std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, std.sys.Stdio, std.sys.Threads,
+    std.os.Libc, TrackerSys,
+} fails { BadConfig, BadList, std.sys.IoError, std.os.Errno } {
     // A peer's timestamp wraps after six days.
     let day: u64 = 86_400
     let interval_s = env_number("BT_INTERVAL", 1_800, 10, day)?
+    let threads = env_number("BT_THREADS", 1, 1, 256)?
     let settings = Settings {
         interval_s,
         min_interval_s: env_number("BT_MIN_INTERVAL", interval_s / 2, 1, interval_s - interval_s / 16)?,
         trusted_proxies: env_networks("BT_TRUSTED_PROXIES")?,
+        threads,
     }
     let limits = Limits {
         max_torrents: env_number("BT_MAX_TORRENTS", 1_000_000, 1, 4_000_000_000)?,
@@ -41,26 +82,96 @@ priv fn run() needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std
         peer_ttl_s: env_number("BT_PEER_TTL", interval_s + interval_s / 2, interval_s + interval_s / 16 + 1, day * 5)?,
     }
     let max_conns = env_number("BT_MAX_CONNECTIONS", 900, 1, 1_000_000)?
-    let port = env_number("BT_PORT", 6_969, 1, 65_535)?
-    let tracker = Tracker.new(move settings, limits, std.crypto.SipKey.random()?, std.sys.Clock.now() / 1_000_000_000)
-    let any = std.sys.SocketAddr.unspecified(port.to_u16())
-    let tcp = std.sys.Net.listen(any, std.sys.ListenOptions { backlog: 4096 })?
-    defer { std.sys.Net.close(move tcp) ?? () }
-    let udp = std.sys.Net.socket(.V4, .Datagram)?
-    defer { std.sys.Net.close(move udp) ?? () }
+    let port: u16 = env_number("BT_PORT", 6_969, 1, 65_535)?.to_u16()
     let with_udp: bool = env_number("BT_UDP", 1, 0, 1)? == 1
-    if with_udp { std.sys.Net.bind(udp, any)? }
-    std.sys.Stdio.eprintln("bloodtracker: listening on 0.0.0.0:$port (${if with_udp { "http, udp" } else { "http" }})")
-    serve(tcp, udp, with_udp, mut tracker, max_conns)?
-    std.sys.Stdio.eprintln("bloodtracker: stopped")
+    let with_v6: bool = env_number("BT_IPV6", 1, 0, 1)? == 1
+    let access = env_access()?
+
+    let key = std.crypto.SipKey.random()?
+    let world = std.sync.Shared.new(World.new(limits, key, threads))
+    defer std.sync.Shared.release_with(move world, { move w => World.close(move w) })
+    reload(world, access)?
+
+    // All sockets first: a port that is taken should stop the start, not one thread.
+    let sockets: Vec<Sockets> = []
+    let v6_works: bool = with_v6
+    for i in 0..threads {
+        let any4 = std.sys.SocketAddr.unspecified(port)
+        let any6 = std.sys.SocketAddr.unspecified_v6(port)
+        let mine = Sockets { tcp4: open_tcp(any4, threads > 1)?, udp4: -1, tcp6: -1, udp6: -1 }
+        if with_udp { mine.udp4 = open_udp(any4, threads > 1)? }
+        if v6_works {
+            mine.tcp6 = open_tcp(any6, threads > 1) catch { e => {
+                if i > 0 { fail e }
+                v6_works = false
+                say("no IPv6 here (${e.kind}), continuing with IPv4")
+                -1
+            } }
+        }
+        if v6_works && with_udp { mine.udp6 = open_udp(any6, threads > 1)? }
+        sockets.push(mine)
+    }
+    let signals = std.sys.Signals.open([.Int, .Term, .Hup])?
+    defer signals.close() ?? ()
+
+    let running = Vec.new_linear<std.sys.Thread<str>>()
+    for i in 0..threads {
+        let job = Job {
+            world: std.sync.Shared.share(world), sockets: sockets[i],
+            tracker: Tracker.new(settings.clone(), key, i, std.sys.Clock.now() / 1_000_000_000),
+            max_conns: (max_conns + threads - 1) / threads,
+        }
+        match std.sys.Thread.spawn(move job, std.sys.Thread.Options { name: .Some("tracker-$i"), stack_bytes: .Some(1_048_576) }, { move j => work(move j) }) {
+            .Ok(t) => running.push_linear(move t),
+            .Err(e) => {
+                let std.sys.Thread.SpawnError { arg, error } = move e
+                say("cannot start thread $i: ${error.kind}")
+                let Job { world: unused, .. } = move arg
+                std.sync.Shared.with(unused, { w => w.ask_to_stop() })
+                std.sync.Shared.release_with(move unused, { move w => World.close(move w) })
+                break
+            },
+        }
+    }
+    say("listening on port $port (http${if with_udp { ", udp" } else { "" }}, ipv4${if v6_works { ", ipv6" } else { "" }}, $threads thread${if threads > 1 { "s" } else { "" }})")
+
+    // This thread only keeps house, so that expiring peers never delays an answer.
+    let turn: u64 = 0
+    while !std.sync.Shared.with(world, { w => w.stopping() }) {
+        let signal: Option<std.sys.Signal> = std.sys.Signals.wait(signals, .Some(500_000_000)) catch { e => {
+            say("cannot wait for signals: ${e.kind}")
+            Option.Some(std.sys.Signal.Term)
+        } }
+        match signal {
+            .Some(.Hup) => reload(world, access) catch {
+                BadList { path, line } => say("access list not loaded, keeping the old one: $path line $line is not an info_hash"),
+                std.sys.IoError { path, kind } => say("access list not loaded, keeping the old one: $path: $kind"),
+            },
+            .Some(_) => std.sync.Shared.with(world, { w => w.ask_to_stop() }),
+            .None => {},
+        }
+        std.sync.Shared.with(world, { w => w.expire(turn, std.sys.Clock.now() / 1_000_000_000) })
+        turn += 1
+    }
+    let failed: bool = false
+    Vec.drain_with(move running, { move t =>
+        let problem = std.sys.Thread.join(move t)
+        if problem.len() > 0 {
+            say("a thread stopped: $problem")
+            failed = true
+        }
+    })
+    if failed { fail std.sys.IoError { path: "server", kind: .Other { code: std.os.EIO } } }
+    say("stopped")
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.os.Libc, TrackerSys } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, TrackerSys } {
         try { run()?; 0 } catch {
-            BadConfig { name, value } => { std.sys.Stdio.eprintln("bloodtracker: invalid $name: $value"); 2 },
-            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("bloodtracker: $path: $kind"); 1 },
-            std.os.Errno { code } => { std.sys.Stdio.eprintln("bloodtracker: errno $code"); 1 },
+            BadConfig { name, value } => { say("invalid $name: $value"); 2 },
+            BadList { path, line } => { say("$path line $line is not an info_hash"); 2 },
+            std.sys.IoError { path, kind } => { say("$path: $kind"); 1 },
+            std.os.Errno { code } => { say("errno $code"); 1 },
         }
     }
 }

@@ -4,16 +4,22 @@ namespace bloodtracker
 priv const PROTOCOL: u64 = 0x417_2710_1980
 /// A connection id stays valid for one to two of these.
 priv const ID_WINDOW_S: u64 = 120
+/// IPv6 peers are 18 bytes each, and an answer should stay in one packet.
+priv const MAX_PEERS6: u64 = 74
 
 /// Derived from the address and the time instead of remembered. Someone who forges a sender
 /// address never sees the id, so the tracker cannot be used to flood third parties.
-priv fn Tracker.connection_id(t: Tracker, ip: u32, window: u64) -> u64 {
-    t.key.hash13_le((ip.to_u64() << 32) | (window & 0xffff_ffff), 8)
+priv fn Tracker.connection_id(t: Tracker, ip: std.sys.IpAddr, window: u64) -> u64 {
+    let who: u64 = match ip {
+        .V4(a) => a.bits().to_u64(),
+        .V6(a) => t.key.hash13_le(a.hi, 8) ^ a.lo,
+    }
+    t.key.hash13_le(t.key.hash13_le(who, 8) ^ window, 8)
 }
 
 /// Answers the datagram `d` from `ip` into the empty `out`; `false` leaves it unanswered.
-pub fn Tracker.datagram(mut t: Tracker, d: [u8], ip: u32, mut out: std.bytes.Bytes) -> bool {
-    if t.answer(d, ip, mut out) {
+pub fn Tracker.datagram(mut t: Tracker, w: World, d: [u8], ip: std.sys.IpAddr, mut out: std.bytes.Bytes) -> bool {
+    if t.answer(w, d, ip, mut out) {
         t.metrics.udp_requests += 1
         true
     } else {
@@ -22,7 +28,7 @@ pub fn Tracker.datagram(mut t: Tracker, d: [u8], ip: u32, mut out: std.bytes.Byt
     }
 }
 
-priv fn Tracker.answer(mut t: Tracker, d: [u8], ip: u32, mut out: std.bytes.Bytes) -> bool {
+priv fn Tracker.answer(mut t: Tracker, w: World, d: [u8], ip: std.sys.IpAddr, mut out: std.bytes.Bytes) -> bool {
     if d.len < 16 { return false }
     let id: u64 = std.bytes.load_u64_be(d, 0)
     let action: u32 = std.bytes.load_u32_be(d, 8)
@@ -37,27 +43,23 @@ priv fn Tracker.answer(mut t: Tracker, d: [u8], ip: u32, mut out: std.bytes.Byte
     }
     if id != t.connection_id(ip, window) && id != t.connection_id(ip, window - 1) { return false }
     if action == 1u32 && d.len >= 98 {
-        let want: u32 = std.bytes.load_u32_be(d, 92)
+        let port: u16 = std.bytes.load_u16_be(d, 96)
+        if port == 0 { return t.refuse_datagram(Refusal.BadPort, transaction, mut out) }
+        // Signed on the wire; negative means "your default".
+        let raw: u32 = std.bytes.load_u32_be(d, 92)
+        let want: u64 = if raw > 0x7fff_ffffu32 { t.settings.default_numwant } else { raw.to_u64() }
         let a = Announce {
             hash: Hash20.at(d, 16),
-            port: std.bytes.load_u16_be(d, 96),
+            from: Endpoint.new(ip, port),
             seeder: std.bytes.load_u64_be(d, 64) == 0,
             event: match std.bytes.load_u32_be(d, 80) { 1 => .Completed, 2 => .Started, 3 => .Stopped, _ => .Update },
-            // Signed on the wire; negative means "your default".
-            want: if want > 0x7fff_ffffu32 { t.settings.default_numwant } else { want.to_u64() },
+            want: std.num.min<u64>(want, if ip is .V4(_) { t.settings.max_numwant } else { std.num.min<u64>(t.settings.max_numwant, MAX_PEERS6) }),
         }
         out.push_u32_be(1u32)
         out.push_u32_be(transaction)
         out.push_u32_be(t.next_interval().to_u32())
         out.push_u64_be(0)
-        let counts = t.apply(a, ip, mut out) catch { r => {
-            t.count_refusal(r)
-            out.clear()
-            out.push_u32_be(3u32)
-            out.push_u32_be(transaction)
-            out.push_str(r.text())
-            return true
-        } }
+        let counts = t.apply(w, a, mut out) catch { r => return t.refuse_datagram(r, transaction, mut out) }
         out.put_u32_be(12, counts.leechers.to_u32())
         out.put_u32_be(16, counts.seeders.to_u32())
         return true
@@ -67,7 +69,7 @@ priv fn Tracker.answer(mut t: Tracker, d: [u8], ip: u32, mut out: std.bytes.Byte
         out.push_u32_be(transaction)
         // 74 is the protocol's limit.
         for i in 0..std.num.min<u64>((d.len - 16) / 20, 74) {
-            let c = t.store.counts(Hash20.at(d, 16 + i * 20)) ?? Counts { seeders: 0, leechers: 0, downloaded: 0 }
+            let c = w.counts(Hash20.at(d, 16 + i * 20)) ?? Counts { seeders: 0, leechers: 0, downloaded: 0 }
             out.push_u32_be(c.seeders.to_u32())
             out.push_u32_be(c.downloaded.to_u32())
             out.push_u32_be(c.leechers.to_u32())
@@ -76,4 +78,13 @@ priv fn Tracker.answer(mut t: Tracker, d: [u8], ip: u32, mut out: std.bytes.Byte
         return true
     }
     false
+}
+
+priv fn Tracker.refuse_datagram(mut t: Tracker, r: Refusal, transaction: u32, mut out: std.bytes.Bytes) -> bool {
+    t.count_refusal(r)
+    out.clear()
+    out.push_u32_be(3u32)
+    out.push_u32_be(transaction)
+    out.push_str(r.text())
+    true
 }
