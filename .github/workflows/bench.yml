@@ -22,4 +22,9 @@ jobs:
           git clone -q --depth 1 --branch "v$version" https://github.com/anomalyco/blood "$RUNNER_TEMP/blood"
           sh "$RUNNER_TEMP/blood/tools/install/install.sh" --version "$version"
           cd src && ~/.blood/bin/blood build --release -o ../build/bloodtracker
-      - run: test/bench/run.sh build/bloodtracker | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Measure
+        run: |
+          test/bench/run.sh build/bloodtracker | tee result.md
+          cat result.md >> "$GITHUB_STEP_SUMMARY"
+          # Also as an annotation, which can be read over the API.
+          echo "::notice title=${{ matrix.os }}::$(sed ':a;N;$!ba;s/\n/%0A/g' result.md)"
