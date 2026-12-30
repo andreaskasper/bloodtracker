@@ -1,3 +1,7 @@
 build
 .git
+.github
+.docker
 docs
+test
+*.md

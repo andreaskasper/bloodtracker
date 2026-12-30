@@ -89,11 +89,14 @@ in German), which is still the best hour on the subject.
 ## Quick start
 
 ```bash
-git clone https://github.com/andreaskasper/bloodtracker
-cd bloodtracker
-docker compose up -d --build
+docker run -d --name bloodtracker --network host --ulimit nofile=65536 \
+  --read-only --cap-drop ALL --restart unless-stopped \
+  ghcr.io/andreaskasper/bloodtracker
 curl http://localhost:6969/health
 ```
+
+Or with the [compose file](docker-compose.yml): `docker compose up -d`. The image
+is for amd64 and arm64.
 
 Then put one or both of these into a torrent, UDP first:
 
@@ -219,7 +222,7 @@ python3 test/e2e.py build/bloodtracker
 ```
 .
 ├── Dockerfile
-├── docker-compose.yml
+├── docker-compose.yml        # published image; docker-compose.build.yml builds it here
 ├── deploy/                   # systemd unit and kernel settings
 ├── docs/                     # the documentation site
 ├── test/

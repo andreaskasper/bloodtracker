@@ -1,7 +1,6 @@
 services:
   bloodtracker:
-    build: .
-    image: bloodtracker
+    image: ghcr.io/andreaskasper/bloodtracker:latest
     # A tracker lives from its clients' addresses. Host networking keeps them intact and saves the
     # detour through Docker's NAT.
     network_mode: host

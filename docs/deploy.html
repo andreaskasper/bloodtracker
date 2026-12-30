@@ -58,8 +58,7 @@
 <p>The compose file in the repository uses host networking. That saves the detour through Docker&rsquo;s NAT, and every peer arrives with its own address.</p><div class="code"><div class="code-head"><span class="dots"><i></i><i></i><i></i></span><span class="name">docker-compose.yml</span></div>
 <pre data-lang="yaml">services:
   bloodtracker:
-    build: .
-    image: bloodtracker
+    image: ghcr.io/andreaskasper/bloodtracker:latest
     # A tracker lives from its clients' addresses. Host networking keeps them intact and saves the
     # detour through Docker's NAT.
     network_mode: host
@@ -75,7 +74,8 @@
     read_only: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
-    restart: unless-stopped</pre></div>
+    restart: unless-stopped</pre></div><p>To build the image from your checkout instead:</p><div class="code"><div class="code-head"><span class="dots"><i></i><i></i><i></i></span><span class="name">shell</span></div>
+<pre data-lang="shell">docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build</pre></div>
 </section>
 <section id="systemd">
 <h2>systemd</h2>

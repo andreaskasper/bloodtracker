@@ -1,0 +1,183 @@
+name: Release
+
+# A tag v* publishes the image and a GitHub release. A dispatch on that tag only rebuilds the image,
+# to pick up a patched libc.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  GHCR_IMAGE: ghcr.io/andreaskasper/bloodtracker
+  # A literal on purpose: a secret in here would be masked in the tag list.
+  DOCKERHUB_IMAGE: docker.io/andreaskasper/bloodtracker
+
+jobs:
+  # One native runner per architecture, because emulating the Blood compiler takes forever. The
+  # Dockerfile runs the unit tests, so a failing test publishes nothing.
+  build:
+    name: Build ${{ matrix.arch }}
+    if: github.ref_type == 'tag'
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      matrix:
+        include:
+          - { arch: amd64, os: ubuntu-24.04 }
+          - { arch: arm64, os: ubuntu-24.04-arm }
+    steps:
+      - uses: actions/checkout@v7
+      - name: The tag has to match the package version
+        run: |
+          grep -q "version: \"${GITHUB_REF_NAME#v}\"" src/package.blood
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and load
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          load: true
+          tags: bloodtracker:test
+          cache-to: type=local,dest=${{ runner.temp }}/cache,mode=max
+      - name: Smoke test and binary
+        run: |
+          docker run -d --name bt -p 6969:6969 bloodtracker:test
+          curl --retry 10 --retry-all-errors --retry-delay 1 -fsS http://127.0.0.1:6969/health
+          docker stop bt
+          test "$(docker inspect -f '{{.State.ExitCode}}' bt)" = 0
+          mkdir dist
+          name="bloodtracker-${GITHUB_REF_NAME#v}-linux-${{ matrix.arch }}"
+          docker cp bt:/bloodtracker "dist/$name"
+          cd dist && sha256sum "$name" > "$name.sha256"
+      - name: Push by digest
+        id: push
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          cache-from: type=local,src=${{ runner.temp }}/cache
+          outputs: type=image,name=${{ env.GHCR_IMAGE }},push-by-digest=true,name-canonical=true,push=true
+          labels: |
+            org.opencontainers.image.title=bloodtracker
+            org.opencontainers.image.description=A fast, small BitTorrent tracker written in Blood
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.url=https://andreaskasper.github.io/bloodtracker/
+            org.opencontainers.image.version=${{ github.ref_name }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.licenses=MIT
+            org.opencontainers.image.vendor=Andreas Kasper
+      - name: Remember the digest
+        run: echo "${{ steps.push.outputs.digest }}" > "dist/digest-${{ matrix.arch }}"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: build-${{ matrix.arch }}
+          path: dist
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    name: Publish image
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    env:
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+    outputs:
+      digest: ${{ steps.publish.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: build-*
+          merge-multiple: true
+          path: dist
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      # Docker Hub joins in as soon as the repository has the secret DOCKERHUB_TOKEN.
+      - if: env.DOCKERHUB_TOKEN != ''
+        uses: docker/login-action@v4
+        with:
+          username: ${{ github.repository_owner }}
+          password: ${{ env.DOCKERHUB_TOKEN }}
+      - name: Tag the same image in every registry
+        id: publish
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          images="$GHCR_IMAGE"
+          if [ -n "$DOCKERHUB_TOKEN" ]; then images="$images $DOCKERHUB_IMAGE"; fi
+          sources=""
+          for arch in amd64 arm64; do sources="$sources $GHCR_IMAGE@$(cat dist/digest-$arch)"; done
+          for image in $images; do
+            docker buildx imagetools create -t "$image:$version" -t "$image:${version%.*}" -t "$image:latest" $sources
+          done
+          digest=$(docker buildx imagetools inspect "$GHCR_IMAGE:$version" --format '{{.Manifest.Digest}}')
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "Published \`$version\` as \`$digest\` to: $images" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/attest-build-provenance@v4
+        with:
+          subject-name: ${{ env.GHCR_IMAGE }}
+          subject-digest: ${{ steps.publish.outputs.digest }}
+          push-to-registry: true
+      - if: env.DOCKERHUB_TOKEN != ''
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-name: ${{ env.DOCKERHUB_IMAGE }}
+          subject-digest: ${{ steps.publish.outputs.digest }}
+          push-to-registry: true
+      - if: env.DOCKERHUB_TOKEN != ''
+        uses: peter-evans/dockerhub-description@v5
+        with:
+          username: ${{ github.repository_owner }}
+          password: ${{ env.DOCKERHUB_TOKEN }}
+          repository: andreaskasper/bloodtracker
+          short-description: "A fast, small BitTorrent tracker: HTTP + UDP, IPv4 + IPv6, Prometheus metrics, under 4 MB"
+          readme-filepath: ./.docker/README.md
+
+  release:
+    name: GitHub release
+    needs: publish
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: build-*
+          merge-multiple: true
+          path: dist
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DIGEST: ${{ needs.publish.outputs.digest }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          {
+            echo '```'
+            echo "docker pull ghcr.io/andreaskasper/bloodtracker:$version"
+            echo '```'
+            echo
+            echo "For amd64 and arm64, digest \`$DIGEST\`. The attached binaries need glibc 2.39 or newer."
+          } > notes.md
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "bloodtracker $version" --notes-file notes.md dist/bloodtracker-*

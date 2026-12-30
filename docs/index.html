@@ -82,11 +82,11 @@
   <div class="wrap narrow">
     <p class="eyebrow">Quick start</p>
     <h2>Running in two steps</h2>
-    <p class="lede" style="margin-bottom:34px">The compose file builds the image: the binary, libc, and nothing else.</p>
+    <p class="lede" style="margin-bottom:34px">The image holds the binary, libc, and nothing else. It is for amd64 and arm64 and stays under 4 MB.</p>
 <div class="steps"><div class="step"><div><h3>Start it</h3><div class="code"><div class="code-head"><span class="dots"><i></i><i></i><i></i></span><span class="name">shell</span></div>
-<pre data-lang="shell">git clone https://github.com/andreaskasper/bloodtracker
-cd bloodtracker
-docker compose up -d --build
+<pre data-lang="shell">docker run -d --name bloodtracker --network host \
+  --ulimit nofile=65536 --read-only --cap-drop ALL \
+  --restart unless-stopped ghcr.io/andreaskasper/bloodtracker
 curl http://localhost:6969/health</pre></div></div></div><div class="step"><div><h3>Put it into a torrent</h3><p>UDP first. Clients that cannot reach it try the next address.</p><div class="code"><div class="code-head"><span class="dots"><i></i><i></i><i></i></span><span class="name">tracker list</span></div>
 <pre data-lang="text">udp://tracker.example.com:6969/announce
 http://tracker.example.com:6969/announce</pre></div></div></div></div><div class="note warn"><strong>This is an experiment.</strong> Blood is pre-alpha, and its ownership checker has known gaps. Without an allow list, the tracker also accepts every torrent that anybody announces. Read <a href="security.html">what that means</a> before you open the port to the world.</div>
