@@ -180,6 +180,7 @@ jobs:
           {
             echo '```'
             echo "docker pull ghcr.io/andreaskasper/bloodtracker:$version"
+            echo "docker pull andreaskasper/bloodtracker:$version"
             echo '```'
             echo
             echo "For amd64 and arm64, digest \`$DIGEST\`. The attached binaries need glibc 2.39 or newer."

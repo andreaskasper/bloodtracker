@@ -10,6 +10,7 @@ RAM, two million peers in 33 MB.
 ![Last Commit](https://img.shields.io/github/last-commit/andreaskasper/bloodtracker.svg)
 ![Commit Activity](https://img.shields.io/github/commit-activity/m/andreaskasper/bloodtracker.svg)
 [![Issues](https://img.shields.io/github/issues/andreaskasper/bloodtracker.svg)](https://github.com/andreaskasper/bloodtracker/issues)
+[![Docker Pulls](https://img.shields.io/docker/pulls/andreaskasper/bloodtracker.svg)](https://hub.docker.com/r/andreaskasper/bloodtracker)
 ![Repo Size](https://img.shields.io/github/repo-size/andreaskasper/bloodtracker.svg)
 [![CI](https://github.com/andreaskasper/bloodtracker/actions/workflows/ci.yml/badge.svg)](https://github.com/andreaskasper/bloodtracker/actions/workflows/ci.yml)
 ![Stars](https://img.shields.io/github/stars/andreaskasper/bloodtracker.svg?style=social)
@@ -96,7 +97,10 @@ curl http://localhost:6969/health
 ```
 
 Or with the [compose file](docker-compose.yml): `docker compose up -d`. The image
-is for amd64 and arm64.
+is for amd64 and arm64, and the same one is on Docker Hub as
+[`andreaskasper/bloodtracker`](https://hub.docker.com/r/andreaskasper/bloodtracker).
+Plain binaries are attached to each
+[release](https://github.com/andreaskasper/bloodtracker/releases).
 
 Then put one or both of these into a torrent, UDP first:
 
